@@ -188,6 +188,64 @@ def extract_media(parts: list) -> "list[dict]":
     return out
 
 
+def normalize_message_received_data(raw: object) -> "Optional[dict]":
+    """Normalize legacy and current Linq ``message.received`` payloads.
+
+    Early Linq webhook payloads nested message fields under ``data.message``.
+    Current deliveries use the API message resource directly, with ``id`` and
+    ``parts`` on ``data`` plus nested ``chat`` and ``sender_handle`` records.
+    Return the legacy-shaped contract consumed by the Hermes adapter so both
+    payload generations follow the same dispatch path.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    legacy_message = raw.get("message")
+    if (
+        isinstance(raw.get("chat_id"), str)
+        and isinstance(raw.get("from"), str)
+        and isinstance(legacy_message, dict)
+        and isinstance(legacy_message.get("id"), str)
+        and isinstance(legacy_message.get("parts"), list)
+    ):
+        return raw
+
+    chat = raw.get("chat")
+    sender = raw.get("sender_handle")
+    if not isinstance(chat, dict) or not isinstance(sender, dict):
+        return None
+    if not isinstance(chat.get("id"), str):
+        return None
+    if not isinstance(sender.get("handle"), str):
+        return None
+    if not isinstance(raw.get("id"), str) or not isinstance(raw.get("parts"), list):
+        return None
+
+    owner = chat.get("owner_handle")
+    recipient_phone = owner.get("handle") if isinstance(owner, dict) else ""
+    received_at = raw.get("sent_at")
+    if not isinstance(received_at, str):
+        received_at = raw.get("created_at")
+    if not isinstance(received_at, str):
+        received_at = ""
+    service = raw.get("service")
+    if service not in {"iMessage", "SMS", "RCS"}:
+        service = "iMessage"
+    return {
+        "chat_id": chat["id"],
+        "from": sender["handle"],
+        "recipient_phone": recipient_phone if isinstance(recipient_phone, str) else "",
+        "received_at": received_at,
+        "is_from_me": raw.get("direction") == "outbound" or sender.get("is_me") is True,
+        "service": service,
+        "message": {
+            "id": raw["id"],
+            "parts": raw["parts"],
+            "reply_to": raw.get("reply_to"),
+        },
+    }
+
+
 def is_group_chat(data: dict) -> bool:
     """Heuristically classify an inbound Linq message as group vs. direct.
 
