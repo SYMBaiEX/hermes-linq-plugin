@@ -32,6 +32,8 @@ from .adapter import (
 )
 from .linq_api import DEFAULT_API_BASE, LinqClient
 
+_CURRENT_WEBHOOK_VERSION = "2026-02-03"
+
 
 # ---------------------------------------------------------------------------
 # argparse wiring
@@ -140,6 +142,8 @@ def _cmd_webhook(args: argparse.Namespace) -> int:
     port = signing.coerce_port(os.getenv("LINQ_WEBHOOK_PORT"), _DEFAULT_WEBHOOK_PORT)
     bind = os.getenv("LINQ_WEBHOOK_BIND") or _DEFAULT_WEBHOOK_BIND
     url = f"{public.rstrip('/')}{path}"
+    separator = "&" if "?" in url else "?"
+    url = f"{url}{separator}version={_CURRENT_WEBHOOK_VERSION}"
     print("Linq webhook registration")
     print(f"  Local listener   : http://{bind}:{port}{path}")
     print(f"  Register this URL in your Linq dashboard:")

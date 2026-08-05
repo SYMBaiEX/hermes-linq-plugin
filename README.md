@@ -80,8 +80,12 @@ gateway's public URL:
 
 ```bash
 hermes linq webhook show --public-url https://your-public-host
-# → register  https://your-public-host/linq/webhook  in the Linq dashboard
+# → register  https://your-public-host/linq/webhook?version=2026-02-03
 ```
+
+The version query pins the subscription to LINQ's current `message.received`
+schema instead of relying on the account's creation-date default. The listener
+continues to accept legacy payloads for existing webhook subscriptions.
 
 Then export the signing secret the dashboard gives you so deliveries are
 verified:
@@ -129,7 +133,7 @@ platforms:
 |---|---|---|
 | `LINQ_API_TOKEN` | — | **Required.** Linq partner API bearer token |
 | `LINQ_FROM_PHONE` | — | Pin a multi-number account to one Linq line (E.164) |
-| `LINQ_WEBHOOK_SECRET` | — | HMAC-SHA256 secret for inbound webhook verification |
+| `LINQ_WEBHOOK_SECRET` | — | Signing secret for Standard Webhooks and legacy HMAC verification |
 | `LINQ_WEBHOOK_PORT` | `8790` | Local webhook listener port |
 | `LINQ_WEBHOOK_PATH` | `/linq/webhook` | Local webhook listener path |
 | `LINQ_WEBHOOK_BIND` | `0.0.0.0` | Webhook listener bind address |
@@ -157,8 +161,10 @@ Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 ## Features
 
 - Real iMessage blue bubbles via the Linq API — no Mac
-- Inbound via HMAC-SHA256 signed webhooks (replay-protected, 5-min drift window)
+- Inbound via Standard Webhooks signatures, with legacy HMAC compatibility
+- Replay protection with a five-minute timestamp drift window
 - At-least-once delivery dedup on `message.id`
+- Historical reconciled messages acknowledged without triggering agent replies
 - Outbound text + media-by-URL, typing indicators, read receipts
 - Inbound image attachments downloaded locally for the vision tools
 - Group-chat mention gating (parity with the Photon / BlueBubbles channels)
@@ -194,21 +200,26 @@ python -m unittest discover -s tests -v
 and Hermes' `BasePlatformAdapter`, so they exercise fully only inside a Hermes
 runtime.
 
-## Notes / assumptions to confirm against a live account
+## Compatibility notes
 
-- **Group detection.** Linq's documented `message.received` payload (mirrored
-  from the OpenClaw plugin) does not include a first-class chat-type field, so
-  `signing.is_group_chat()` infers group vs. DM from `is_group` / `group_id` /
-  `participants`. Confirm against a real Linq group webhook and tighten if Linq
-  exposes an explicit type.
+- **Webhook payloads.** New registrations pin the current `2026-02-03` payload
+  with the URL query shown above. The normalizer also accepts the legacy nested
+  message shape so existing subscriptions continue working.
+- **Group detection.** Current payloads use the documented `chat.is_group`
+  field. Legacy payloads fall back to `is_group`, `group_id`, `group_name`, or
+  participant-count hints.
+- **Reconciled messages.** LINQ may deliver historical messages with
+  `reconciled_at` after service recovery. The plugin acknowledges those events
+  but intentionally does not dispatch them to Hermes, preventing stale
+  automatic replies.
 - **Outbound media.** Linq sends media by **public URL**, not multipart upload,
   so `send_image` forwards a URL and the standalone/cron path skips local files
   with a logged note. If your Linq plan offers an upload endpoint, wire it into
   `LinqClient.send_message`.
-- **Webhook signature.** Verification matches the OpenClaw plugin's scheme
-  (`hex(hmac_sha256(secret, "{timestamp}.{body}"))`, `X-Webhook-Timestamp` /
-  `X-Webhook-Signature`). Adjust `signing.verify_signature` if your dashboard
-  documents a different header layout.
+- **Webhook signatures.** Current deliveries use Standard Webhooks
+  (`webhook-id`, `webhook-timestamp`, and `webhook-signature`). LINQ also sends
+  deprecated `X-Webhook-*` headers, which remain supported for existing
+  subscriptions.
 
 ## License
 

@@ -3,6 +3,7 @@
 These use only the standard library so they run anywhere — no Hermes runtime,
 httpx, or aiohttp required.  Run with:  python -m unittest discover -s tests
 """
+import base64
 import hashlib
 import hmac
 import os
@@ -18,6 +19,35 @@ import signing  # noqa: E402
 def _sign(secret: str, ts: int, body: bytes) -> str:
     msg = f"{ts}.".encode("utf-8") + body
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _standard_secret(key: bytes) -> str:
+    return "whsec_" + base64.b64encode(key).decode("ascii")
+
+
+def _standard_sign(key: bytes, webhook_id: str, ts: int, body: bytes) -> str:
+    message = f"{webhook_id}.{ts}.".encode("utf-8") + body
+    signature = base64.b64encode(
+        hmac.new(key, message, hashlib.sha256).digest()
+    ).decode("ascii")
+    return f"v1,{signature}"
+
+
+def _current_message_data(**overrides):
+    data = {
+        "id": "msg-2",
+        "parts": [{"type": "text", "value": "hello"}],
+        "direction": "inbound",
+        "service": "iMessage",
+        "sent_at": "2026-08-04T08:12:19Z",
+        "sender_handle": {"handle": "+15550001111", "is_me": False},
+        "chat": {
+            "id": "chat-2",
+            "owner_handle": {"handle": "+15550002222"},
+        },
+    }
+    data.update(overrides)
+    return data
 
 
 class VerifySignatureTest(unittest.TestCase):
@@ -108,6 +138,89 @@ class VerifySignatureTest(unittest.TestCase):
             )
         )
 
+    def test_standard_webhooks_signature(self):
+        key = b"standard-webhook-secret"
+        webhook_id = "evt-123"
+        signature = _standard_sign(key, webhook_id, self.now, self.body)
+        self.assertTrue(
+            signing.verify_standard_signature(
+                body=self.body,
+                webhook_id=webhook_id,
+                timestamp_header=str(self.now),
+                signature_header=f"v1,invalid {signature}",
+                signing_secret=_standard_secret(key),
+                now=self.now,
+            )
+        )
+
+    def test_standard_webhooks_signature_rejects_invalid_inputs(self):
+        key = b"standard-webhook-secret"
+        webhook_id = "evt-123"
+        signature = _standard_sign(key, webhook_id, self.now, self.body)
+        common = {
+            "body": self.body,
+            "webhook_id": webhook_id,
+            "timestamp_header": str(self.now),
+            "signature_header": signature,
+            "signing_secret": _standard_secret(key),
+            "now": self.now,
+        }
+        self.assertFalse(
+            signing.verify_standard_signature(**{**common, "webhook_id": "other"})
+        )
+        self.assertFalse(
+            signing.verify_standard_signature(
+                **{**common, "timestamp_header": str(self.now - 10_000)}
+            )
+        )
+        self.assertFalse(
+            signing.verify_standard_signature(**{**common, "signing_secret": "not-base64"})
+        )
+
+    def test_combined_verifier_accepts_current_or_legacy_signature(self):
+        key = b"standard-webhook-secret"
+        webhook_id = "evt-123"
+        self.assertTrue(
+            signing.verify_webhook_signature(
+                body=self.body,
+                signing_secret=_standard_secret(key),
+                webhook_id=webhook_id,
+                standard_timestamp=str(self.now),
+                standard_signature=_standard_sign(
+                    key, webhook_id, self.now, self.body
+                ),
+                now=self.now,
+            )
+        )
+        self.assertTrue(
+            signing.verify_webhook_signature(
+                body=self.body,
+                signing_secret=self.secret,
+                legacy_timestamp=str(self.now),
+                legacy_signature=_sign(self.secret, self.now, self.body),
+                now=self.now,
+            )
+        )
+
+    def test_combined_verifier_rejects_incomplete_or_invalid_headers(self):
+        self.assertFalse(
+            signing.verify_webhook_signature(
+                body=self.body,
+                signing_secret=self.secret,
+                webhook_id="evt-123",
+                now=self.now,
+            )
+        )
+        self.assertFalse(
+            signing.verify_webhook_signature(
+                body=self.body,
+                signing_secret=self.secret,
+                legacy_timestamp=str(self.now),
+                legacy_signature="invalid",
+                now=self.now,
+            )
+        )
+
 
 class MentionGatingTest(unittest.TestCase):
     def test_defaults_match_hermes_wake_words(self):
@@ -140,6 +253,149 @@ class MentionGatingTest(unittest.TestCase):
 
 
 class ParsingTest(unittest.TestCase):
+    def test_normalize_legacy_message_received_data(self):
+        data = {
+            "chat_id": "chat-1",
+            "from": "+15550001111",
+            "message": {"id": "msg-1", "parts": [{"type": "text", "value": "hi"}]},
+        }
+        self.assertIs(signing.normalize_message_received_data(data), data)
+
+    def test_normalize_current_message_received_data(self):
+        data = _current_message_data(
+            reply_to={"message_id": "msg-1", "part_index": 0},
+        )
+        normalized = signing.normalize_message_received_data(data)
+        self.assertIsNotNone(normalized)
+        self.assertEqual(normalized["chat_id"], "chat-2")
+        self.assertEqual(normalized["from"], "+15550001111")
+        self.assertEqual(normalized["recipient_phone"], "+15550002222")
+        self.assertFalse(normalized["is_from_me"])
+        self.assertEqual(normalized["service"], "iMessage")
+        self.assertEqual(normalized["message"]["id"], "msg-2")
+        self.assertEqual(normalized["message"]["parts"][0]["value"], "hello")
+        self.assertEqual(normalized["message"]["reply_to"]["message_id"], "msg-1")
+
+    def test_normalize_current_payload_timestamp_and_service_fallbacks(self):
+        data = _current_message_data(
+            sent_at="not-a-timestamp",
+            created_at="2026-08-04T08:12:20Z",
+            service="unknown",
+        )
+        normalized = signing.normalize_message_received_data(data)
+        self.assertEqual(normalized["received_at"], "2026-08-04T08:12:20Z")
+        self.assertEqual(normalized["service"], "iMessage")
+
+    def test_normalize_current_payload_uses_envelope_timestamp(self):
+        data = _current_message_data(sent_at="not-a-timestamp")
+        normalized = signing.normalize_message_received_data(
+            data,
+            envelope_created_at="2026-08-04T08:12:21Z",
+        )
+        self.assertEqual(normalized["received_at"], "2026-08-04T08:12:21Z")
+
+    def test_normalize_current_payload_rejects_naive_timestamps(self):
+        normalized = signing.normalize_message_received_data(
+            _current_message_data(sent_at="2026-08-04T08:12:21"),
+        )
+        self.assertEqual(normalized["received_at"], "")
+
+    def test_normalize_current_payload_marks_outbound_echoes(self):
+        outbound = signing.normalize_message_received_data(
+            _current_message_data(direction="outbound")
+        )
+        sender_is_me = signing.normalize_message_received_data(
+            _current_message_data(
+                sender_handle={"handle": "+15550002222", "is_me": True},
+            )
+        )
+        self.assertTrue(outbound["is_from_me"])
+        self.assertTrue(sender_is_me["is_from_me"])
+
+    def test_normalize_rejects_incomplete_current_payload(self):
+        self.assertIsNone(signing.normalize_message_received_data({"id": "msg-3"}))
+
+    def test_normalize_rejects_blank_identifiers_and_invalid_direction(self):
+        self.assertIsNone(
+            signing.normalize_message_received_data(
+                _current_message_data(chat={"id": " ", "owner_handle": {}})
+            )
+        )
+        self.assertIsNone(
+            signing.normalize_message_received_data(
+                _current_message_data(sender_handle={"handle": " "})
+            )
+        )
+        self.assertIsNone(
+            signing.normalize_message_received_data(_current_message_data(id=""))
+        )
+        self.assertIsNone(
+            signing.normalize_message_received_data(
+                _current_message_data(direction="sideways")
+            )
+        )
+
+    def test_normalize_rejects_invalid_reply_context(self):
+        for reply_to in ("msg-1", ["msg-1"], {"message_id": ""}, {"part_index": -1}):
+            with self.subTest(reply_to=reply_to):
+                self.assertIsNone(
+                    signing.normalize_message_received_data(
+                        _current_message_data(reply_to=reply_to)
+                    )
+                )
+
+    def test_normalize_missing_owner_handle_keeps_recipient_unknown(self):
+        normalized = signing.normalize_message_received_data(
+            _current_message_data(chat={"id": "chat-2", "is_group": False})
+        )
+        self.assertIsNone(normalized["recipient_phone"])
+
+    def test_normalize_reconciled_message_is_suppressed(self):
+        normalized = signing.normalize_message_received_data(
+            _current_message_data(reconciled_at="2026-08-04T09:15:00Z")
+        )
+        self.assertEqual(normalized["reconciled_at"], "2026-08-04T09:15:00Z")
+        self.assertTrue(signing.is_reconciled_message(normalized))
+        self.assertIsNone(
+            signing.normalize_message_received_data(
+                _current_message_data(reconciled_at="not-a-timestamp")
+            )
+        )
+
+    def test_normalize_current_payload_maps_group_flag(self):
+        dm = signing.normalize_message_received_data(_current_message_data())
+        group = signing.normalize_message_received_data(
+            _current_message_data(
+                chat={
+                    "id": "chat-3",
+                    "is_group": True,
+                    "owner_handle": {"handle": "+15550002222"},
+                },
+            )
+        )
+        self.assertFalse(dm["is_group"])
+        self.assertFalse(signing.is_group_chat(dm))
+        self.assertTrue(group["is_group"])
+        self.assertTrue(signing.is_group_chat(group))
+        self.assertFalse(
+            signing.message_matches_mention(
+                signing.extract_text(group["message"]["parts"]),
+                signing.compile_mention_patterns(None),
+            )
+        )
+
+    def test_normalize_rejects_invalid_legacy_reply_context(self):
+        data = {
+            "chat_id": "chat-1",
+            "from": "+15550001111",
+            "message": {
+                "id": "msg-1",
+                "parts": [{"type": "text", "value": "hi"}],
+                "reply_to": "msg-0",
+            },
+        }
+        self.assertIsNone(signing.normalize_message_received_data(data))
+
     def test_extract_text_joins_text_parts(self):
         parts = [
             {"type": "text", "value": "hello"},

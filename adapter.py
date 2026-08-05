@@ -9,10 +9,11 @@ the bundled BlueBubbles and Photon iMessage channels.
 Inbound:
     Linq Blue v3 POSTs signed JSON webhooks to a URL you register in the Linq
     dashboard.  The adapter runs an aiohttp server on ``LINQ_WEBHOOK_PORT``,
-    verifies the ``X-Webhook-Signature`` HMAC (``hex(hmac_sha256(secret,
-    "{ts}.{body}"))``), rejects deliveries with a timestamp drift > 5 minutes,
-    dedupes on ``message.id``, and dispatches a normalized ``MessageEvent`` to
-    the gateway runner via ``BasePlatformAdapter.handle_message``.
+    verifies current Standard Webhooks signatures (with legacy
+    ``X-Webhook-*`` compatibility), rejects deliveries with a timestamp drift
+    > 5 minutes, dedupes on ``message.id``, and dispatches a normalized
+    ``MessageEvent`` to the gateway runner via
+    ``BasePlatformAdapter.handle_message``.
 
 Outbound:
     Linq exposes a public REST API, so — unlike Photon — there is no Node
@@ -268,13 +269,14 @@ class LinqAdapter(BasePlatformAdapter):
     async def _handle_webhook(self, request: "web.Request") -> "web.Response":
         body = await request.read()
         if self._webhook_secret:
-            ts = request.headers.get("X-Webhook-Timestamp", "")
-            sig = request.headers.get("X-Webhook-Signature", "")
-            if not signing.verify_signature(
+            if not signing.verify_webhook_signature(
                 body=body,
-                timestamp_header=ts,
-                signature_header=sig,
                 signing_secret=self._webhook_secret,
+                webhook_id=request.headers.get("webhook-id", ""),
+                standard_timestamp=request.headers.get("webhook-timestamp", ""),
+                standard_signature=request.headers.get("webhook-signature", ""),
+                legacy_timestamp=request.headers.get("X-Webhook-Timestamp", ""),
+                legacy_signature=request.headers.get("X-Webhook-Signature", ""),
             ):
                 logger.warning("[linq] rejected webhook with bad signature")
                 return web.Response(status=401, text="invalid signature")
@@ -306,11 +308,23 @@ class LinqAdapter(BasePlatformAdapter):
                 )
             return web.Response(text="ok")
 
-        data = payload.get("data") or {}
+        data = signing.normalize_message_received_data(
+            payload.get("data"),
+            envelope_created_at=payload.get("created_at"),
+        )
+        if data is None:
+            logger.warning("[linq] rejected message.received with unsupported payload shape")
+            return web.Response(status=400, text="invalid message.received data")
         message = data.get("message") or {}
         msg_id = message.get("id")
         if not msg_id:
             return web.Response(status=400, text="missing message.id")
+        if signing.is_reconciled_message(data):
+            logger.info(
+                "[linq] acknowledged reconciled historical message msg=%s without dispatch",
+                msg_id,
+            )
+            return web.Response(text="ok (reconciled)")
         if self._is_duplicate(msg_id):
             return web.Response(text="ok (dup)")
 
