@@ -18,14 +18,15 @@ import linq_api  # noqa: E402
 
 class LocalMediaPathTest(unittest.TestCase):
     def test_decodes_posix_file_uri_and_localhost(self):
-        self.assertEqual(
-            linq_api.local_media_path("file:///tmp/generated%20image.png"),
-            "/tmp/generated image.png",
-        )
-        self.assertEqual(
-            linq_api.local_media_path("file://localhost/tmp/generated.png"),
-            "/tmp/generated.png",
-        )
+        with mock.patch.object(linq_api.os, "name", "posix"):
+            self.assertEqual(
+                linq_api.local_media_path("file:///tmp/generated%20image.png"),
+                "/tmp/generated image.png",
+            )
+            self.assertEqual(
+                linq_api.local_media_path("file://localhost/tmp/generated.png"),
+                "/tmp/generated.png",
+            )
 
     def test_decodes_windows_drive_and_unc_file_uris(self):
         with mock.patch.object(linq_api.os, "name", "nt"):

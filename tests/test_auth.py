@@ -13,8 +13,12 @@ class AuthTest(unittest.TestCase):
         # Point ~/.hermes at a throwaway dir for the duration of each test.
         self._tmp = tempfile.TemporaryDirectory()
         self._home = self._tmp.name
-        self._old_home = os.environ.get("HOME")
+        self._old_env = {
+            var: os.environ.get(var)
+            for var in ("HOME", "HERMES_HOME", "LINQ_API_TOKEN", "LINQ_FROM_PHONE")
+        }
         os.environ["HOME"] = self._home
+        os.environ["HERMES_HOME"] = self._home
         for var in ("LINQ_API_TOKEN", "LINQ_FROM_PHONE"):
             os.environ.pop(var, None)
         import auth
@@ -22,10 +26,11 @@ class AuthTest(unittest.TestCase):
         self.auth = auth
 
     def tearDown(self):
-        if self._old_home is not None:
-            os.environ["HOME"] = self._old_home
-        for var in ("LINQ_API_TOKEN", "LINQ_FROM_PHONE"):
-            os.environ.pop(var, None)
+        for var, value in self._old_env.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
         self._tmp.cleanup()
 
     def test_store_and_load_roundtrip(self):
@@ -45,6 +50,7 @@ class AuthTest(unittest.TestCase):
         self.assertIsNone(self.auth.load_token())
         self.assertIsNone(self.auth.load_from_phone())
 
+    @unittest.skipIf(os.name == "nt", "Windows does not expose POSIX mode bits")
     def test_auth_file_is_chmod_600(self):
         self.auth.store_credentials("tok")
         path = self.auth._auth_json_path()
