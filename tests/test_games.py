@@ -77,6 +77,20 @@ class MinimaxTest(unittest.TestCase):
 
         self.assertFalse(x_can_force_win(games.GameState.empty()))
 
+    def test_equivalent_positions_reuse_memoized_search(self):
+        state = games.GameState(("x", None, None, None, None, None, None, None, None), "o")
+        games._minimax_score.cache_clear()
+
+        self.assertEqual(games.optimal_o_move(state), 4)
+        after_first = games._minimax_score.cache_info()
+        equivalent = games.GameState(tuple(state.board), state.turn)
+        self.assertEqual(games.optimal_o_move(equivalent), 4)
+        after_second = games._minimax_score.cache_info()
+
+        self.assertGreater(after_first.misses, 0)
+        self.assertEqual(after_second.misses, after_first.misses)
+        self.assertGreaterEqual(after_second.hits, after_first.hits + len(state.legal_moves()))
+
 
 class RenderingTest(unittest.TestCase):
     def test_html_is_static_and_escaped(self):
