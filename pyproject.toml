@@ -29,4 +29,7 @@ linq = "hermes_linq_plugin:register"
 # The plugin modules live at the repo root (so the directory can also be
 # dropped straight into ``~/.hermes/plugins/linq/``). Map them into an
 # importable package name for the pip-install path.
-py-modules = ["__init__", "adapter", "cli", "auth", "signing", "linq_api"]
+packages = ["hermes_linq_plugin"]
+
+[tool.setuptools.package-dir]
+hermes_linq_plugin = "."
