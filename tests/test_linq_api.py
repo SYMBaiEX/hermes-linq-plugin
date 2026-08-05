@@ -9,10 +9,41 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import linq_api  # noqa: E402
+
+
+class LocalMediaPathTest(unittest.TestCase):
+    def test_decodes_posix_file_uri_and_localhost(self):
+        self.assertEqual(
+            linq_api.local_media_path("file:///tmp/generated%20image.png"),
+            "/tmp/generated image.png",
+        )
+        self.assertEqual(
+            linq_api.local_media_path("file://localhost/tmp/generated.png"),
+            "/tmp/generated.png",
+        )
+
+    def test_decodes_windows_drive_and_unc_file_uris(self):
+        with mock.patch.object(linq_api.os, "name", "nt"):
+            self.assertEqual(
+                linq_api.local_media_path(
+                    "file:///C:/Users/austi/AppData/Local/generated%20image.png"
+                ),
+                r"C:\Users\austi\AppData\Local\generated image.png",
+            )
+            self.assertEqual(
+                linq_api.local_media_path("file://media-server/share/generated.png"),
+                r"\\media-server\share\generated.png",
+            )
+
+    def test_leaves_plain_paths_and_https_urls_unchanged(self):
+        for source in (r"C:\generated\image.png", "https://cdn.example.com/image.png"):
+            with self.subTest(source=source):
+                self.assertEqual(linq_api.local_media_path(source), source)
 
 
 class _FakeResponse:
@@ -96,6 +127,16 @@ class UploadAttachmentTest(unittest.IsolatedAsyncioTestCase):
         client = linq_api.LinqClient("tok", client=fake)
         with self.assertRaises(linq_api.LinqApiError):
             await client.upload_attachment(self.path)
+
+    async def test_oversized_file_fails_before_opening(self):
+        client = linq_api.LinqClient("tok", client=_FakeAsyncClient([]))
+        with (
+            mock.patch.object(linq_api, "_MAX_ATTACHMENT_BYTES", len(self.blob) - 1),
+            mock.patch("builtins.open", side_effect=AssertionError("file was opened")),
+        ):
+            with self.assertRaises(linq_api.LinqApiError) as raised:
+                await client.upload_attachment(self.path)
+        self.assertEqual(raised.exception.status, 413)
 
     async def test_upload_raises_on_failed_put(self):
         fake = _FakeAsyncClient(

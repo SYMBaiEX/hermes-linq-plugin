@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, List, Optional
 
 try:
@@ -42,6 +44,35 @@ REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
 
 # Linq rejects attachment uploads above this documented limit.
 _MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
+
+
+def local_media_path(source: str) -> str:
+    """Convert a local ``file://`` URI into a native filesystem path.
+
+    Generated media may arrive as a plain path or a file URI. File URIs can
+    contain percent-encoded characters, a ``localhost`` authority, a Windows
+    drive, or a UNC host, so slicing off the scheme is not sufficient.
+    """
+    value = str(source)
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() != "file":
+        return value
+
+    path = unquote(parsed.path)
+    host = parsed.netloc
+    if os.name == "nt":
+        if host and host.lower() != "localhost":
+            if len(host) == 2 and host[1] == ":":
+                path = f"{host}{path}"
+            else:
+                path = f"//{host}{path}"
+        elif len(path) >= 3 and path[0] == "/" and path[2] == ":":
+            path = path[1:]
+        return path.replace("/", "\\")
+
+    if host and host.lower() != "localhost":
+        return f"//{host}{path}"
+    return path
 
 
 class LinqApiError(RuntimeError):
@@ -185,10 +216,11 @@ class LinqClient:
         from the response (the URL is signed over them).
         """
         import mimetypes
-        import os
-
+        file_size = os.path.getsize(file_path)
+        if file_size > _MAX_ATTACHMENT_BYTES:
+            raise LinqApiError(413, f"attachment exceeds Linq's 100MB limit: {file_path}")
         with open(file_path, "rb") as fh:
-            blob = fh.read()
+            blob = fh.read(_MAX_ATTACHMENT_BYTES + 1)
         if len(blob) > _MAX_ATTACHMENT_BYTES:
             raise LinqApiError(413, f"attachment exceeds Linq's 100MB limit: {file_path}")
         name = filename or os.path.basename(file_path) or "attachment"
