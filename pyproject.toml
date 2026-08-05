@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hermes-linq-plugin"
-version = "0.1.0"
+version = "0.2.0"
 description = "Linq iMessage gateway adapter for Hermes Agent — real iMessage over the Linq API, no Mac required"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Linq" }]
 requires-python = ">=3.10"
 keywords = ["hermes", "hermes-agent", "linq", "imessage", "gateway", "platform", "plugin", "messaging"]
@@ -18,7 +18,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://linqapp.com"
-Repository = "https://github.com/linq-team/hermes-linq-plugin"
+Repository = "https://github.com/SYMBaiEX/hermes-linq-plugin"
 
 # Hermes discovers pip-installed plugins through this entry-point group. The
 # value points at the package's ``register(ctx)`` callable.

@@ -1,0 +1,195 @@
+"""Focused tests for the conversation-native LINQ tool handlers."""
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parent.parent
+PACKAGE = "_linq_tools_test"
+SESSION = {
+    "HERMES_SESSION_PLATFORM": "linq",
+    "HERMES_SESSION_CHAT_ID": "chat-current",
+    "HERMES_SESSION_MESSAGE_ID": "message-current",
+    "HERMES_SESSION_USER_ID": "+15550000000",
+}
+
+
+def _load_module(name: str):
+    qualified = f"{PACKAGE}.{name}"
+    spec = importlib.util.spec_from_file_location(qualified, ROOT / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[qualified] = module
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+package = types.ModuleType(PACKAGE)
+package.__path__ = [str(ROOT)]
+sys.modules[PACKAGE] = package
+auth = _load_module("auth")
+linq_api = _load_module("linq_api")
+
+gateway = types.ModuleType("gateway")
+session_context = types.ModuleType("gateway.session_context")
+session_context.get_session_env = lambda name, default="": SESSION.get(name, default)
+sys.modules["gateway"] = gateway
+sys.modules["gateway.session_context"] = session_context
+
+tools = _load_module("tools")
+
+
+class _FakeClient:
+    instances = []
+
+    def __init__(self, token, api_base):
+        self.token = token
+        self.api_base = api_base
+        self.calls = []
+        self.__class__.instances.append(self)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return None
+
+    async def send_message(self, chat_id, **kwargs):
+        self.calls.append(("send_message", chat_id, kwargs))
+        return {"message_id": "question-1", "chat_id": chat_id}
+
+    async def create_poll(self, chat_id, options, **kwargs):
+        self.calls.append(("create_poll", chat_id, options, kwargs))
+        return {"message_id": "poll-1", "options": [{"id": "option-1", "text": options[0]}]}
+
+    async def send_reaction(self, message_id, reaction_type, **kwargs):
+        self.calls.append(("send_reaction", message_id, reaction_type, kwargs))
+        return True
+
+    async def check_imessage_capability(self, address):
+        self.calls.append(("check", address))
+        return {"address": address, "available": True, "service": "iMessage"}
+
+    async def get_location(self, chat_id):
+        self.calls.append(("get_location", chat_id))
+        return {
+            "data": {
+                "features": [
+                    {
+                        "geometry": {"coordinates": [-97.7, 30.2]},
+                        "properties": {
+                            "handle": "+15550000000",
+                            "address": "123 Example Ave",
+                        },
+                    }
+                ]
+            }
+        }
+
+
+class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        _FakeClient.instances.clear()
+        self.patches = (
+            mock.patch.object(tools, "LinqClient", _FakeClient),
+            mock.patch.object(tools, "_client_config", return_value=("token", "https://api.example/v3")),
+        )
+        for patcher in self.patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_rich_message_infers_effect_and_utf16_decoration(self):
+        result = json.loads(
+            await tools._handle_rich_message(
+                {"text": "🎮 go", "effect": "confetti", "text_animation": "jitter"}
+            )
+        )
+
+        self.assertTrue(result["success"])
+        call = _FakeClient.instances[-1].calls[0]
+        self.assertEqual(call[0:2], ("send_message", "chat-current"))
+        self.assertEqual(call[2]["effect"], {"type": "screen", "name": "confetti"})
+        self.assertEqual(
+            call[2]["text_decorations"],
+            [{"range": [0, 5], "animation": "jitter"}],
+        )
+
+    async def test_create_poll_sends_question_then_native_poll(self):
+        result = json.loads(
+            await tools._handle_create_poll(
+                {"question": "Choose a move", "options": ["Attack", "Defend"]}
+            )
+        )
+
+        self.assertEqual(result["poll"]["message_id"], "poll-1")
+        calls = _FakeClient.instances[-1].calls
+        self.assertEqual([call[0] for call in calls], ["send_message", "create_poll"])
+        self.assertEqual(calls[1][2], ["Attack", "Defend"])
+        self.assertTrue(calls[1][3]["idempotency_key"].startswith("hermes-poll-"))
+
+    async def test_reaction_defaults_to_triggering_message(self):
+        await tools._handle_reaction(
+            {"reaction_type": "custom", "custom_emoji": "🧠"}
+        )
+
+        call = _FakeClient.instances[-1].calls[0]
+        self.assertEqual(call[1], "message-current")
+        self.assertEqual(call[3]["custom_emoji"], "🧠")
+
+    async def test_capability_never_returns_participant_address(self):
+        result = json.loads(await tools._handle_check_imessage({}))
+
+        self.assertEqual(
+            result,
+            {"success": True, "capability": {"available": True, "service": "iMessage"}},
+        )
+
+    def test_sanitizer_redacts_phone_values_and_voter_fields(self):
+        result = tools._sanitize_response(
+            {
+                "summary": "vote from +15550000000",
+                "voter_handle": {"handle": "+15550000000"},
+            }
+        )
+
+        self.assertNotIn("+15550000000", json.dumps(result))
+        self.assertEqual(result["voter_handle"], "<redacted>")
+
+    async def test_location_keeps_address_but_redacts_handle(self):
+        result = json.loads(await tools._handle_get_location({}))
+        properties = result["location"]["data"]["features"][0]["properties"]
+
+        self.assertEqual(properties["handle"], "<redacted>")
+        self.assertEqual(properties["address"], "123 Example Ave")
+
+    async def test_tools_reject_non_linq_sessions(self):
+        with mock.patch.dict(SESSION, {"HERMES_SESSION_PLATFORM": "telegram"}):
+            with self.assertRaises(RuntimeError):
+                await tools._handle_rich_message({"text": "nope"})
+
+
+class RegistrationTest(unittest.TestCase):
+    def test_registers_async_tools_and_gates_app_cards(self):
+        calls = []
+        ctx = types.SimpleNamespace(register_tool=lambda **kwargs: calls.append(kwargs))
+
+        tools.register_tools(ctx)
+
+        names = {call["name"] for call in calls}
+        self.assertIn("linq_create_poll", names)
+        self.assertIn("linq_update_app_card", names)
+        self.assertTrue(all(call["is_async"] for call in calls))
+        app_call = next(call for call in calls if call["name"] == "linq_send_app_card")
+        self.assertIs(app_call["check_fn"], tools._app_card_available)
+        update_call = next(call for call in calls if call["name"] == "linq_update_app_card")
+        self.assertIs(update_call["check_fn"], tools._tool_available)
+
+
+if __name__ == "__main__":
+    unittest.main()

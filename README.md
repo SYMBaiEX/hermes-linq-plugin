@@ -144,6 +144,24 @@ platforms:
 | `LINQ_REQUIRE_MENTION` | `false` | Gate group chats on a wake word |
 | `LINQ_MENTION_PATTERNS` | Hermes wake words | Group mention regexes |
 | `LINQ_HOME_CHANNEL` | — | Default chat id for cron / notification delivery |
+| `LINQ_IMESSAGE_APP_NAME` | — | Real Messages extension display name; enables app-card sends |
+| `LINQ_IMESSAGE_APP_TEAM_ID` | — | 10-character Apple team id for the extension |
+| `LINQ_IMESSAGE_APP_BUNDLE_ID` | — | Messages extension bundle id |
+| `LINQ_IMESSAGE_APP_STORE_ID` | — | Optional numeric App Store id |
+
+For compact tool-call updates in one edited bubble, enable Hermes' native
+progress renderer for LINQ:
+
+```yaml
+display:
+  platforms:
+    linq:
+      tool_progress: new
+      tool_progress_grouping: accumulate
+```
+
+LINQ permits five edits to a message during the first 15 minutes. The plugin
+tracks that limit locally so an unusually long turn degrades predictably.
 
 ## Authorization
 
@@ -165,8 +183,18 @@ Set `LINQ_ALLOW_ALL_USERS=true` only for local development.
 - Replay protection with a five-minute timestamp drift window
 - At-least-once delivery dedup on `message.id`
 - Historical reconciled messages acknowledged without triggering agent replies
-- Outbound text + media-by-URL, typing indicators, read receipts
+- Outbound text, rich links, uploaded media, documents, typing, and read receipts
+- Native message edits wired into Hermes tool-progress and status updates
+- iMessage screen/bubble effects plus animated and styled text
+- Built-in and custom Unicode emoji reactions; inbound reaction events become agent turns
+- Native iMessage polls for trivia, branching choices, and turn-based play
+- Poll tally, option-add, and agent-vote tools
+- Native voice-memo delivery for generated local audio and public audio URLs
+- Consent-gated location requests and GeoJSON location reads
+- Capability checks before iMessage-only interactions
+- Conditional iMessage app-card send and in-place redraw support
 - Inbound image attachments downloaded locally for the vision tools
+- Inbound rich-link and iMessage app-card parts described to the agent
 - Group-chat mention gating (parity with the Photon / BlueBubbles channels)
 - E.164 phone numbers treated as PII and redacted before reaching the LLM
 - Cron / `send_message` delivery, including out-of-process (`standalone_sender`)
@@ -181,7 +209,10 @@ Outbound:  agent → LinqClient (httpx) → Linq REST API → iMessage
 
 - `adapter.py` — `LinqAdapter(BasePlatformAdapter)`, the webhook server, and the
   `register(ctx)` plugin entry point.
-- `linq_api.py` — async Linq REST client (send / typing / read / reaction / probe).
+- `linq_api.py` — async Linq REST client for messages, edits, rich content,
+  polls, reactions, app cards, location, voice memos, typing/read state, and probes.
+- `tools.py` — session-scoped Hermes tools that target the current LINQ chat
+  without exposing chat ids, phone numbers, or credentials to the model.
 - `signing.py` — dependency-free webhook-signature verification, mention gating,
   and payload parsing (unit-tested in isolation).
 - `auth.py` — credential storage in `~/.hermes/auth.json`.
@@ -200,6 +231,45 @@ python -m unittest discover -s tests -v
 and Hermes' `BasePlatformAdapter`, so they exercise fully only inside a Hermes
 runtime.
 
+## Native games and rich experiences
+
+The agent can play immediately through native iMessage polls. Ask it for
+trivia, a choose-your-path story, a tactical turn, or a vote. It sends the
+question as a text bubble followed by Apple's poll bubble, can read the tally,
+and can cast its own line's vote. A tapback on an agent message also starts a
+new agent turn, enabling reaction-driven interactions.
+
+`imessage_app` cards are a separate tier. They can redraw a game board in
+place, but the interactive surface is rendered by a real Messages app
+extension installed on the recipient's device. Configure the four
+`LINQ_IMESSAGE_APP_*` identity values only for an extension you ship. The send
+tool stays hidden without a valid identity; the plugin never fabricates one.
+
+The currently registered model tools are:
+
+- `linq_send_rich_message`, `linq_react`, and `linq_send_voice_memo`
+- `linq_create_poll`, `linq_get_poll`, `linq_add_poll_options`, and `linq_vote_poll`
+- `linq_check_imessage`, `linq_request_location`, and `linq_get_location`
+- `linq_send_app_card` (identity-gated) and `linq_update_app_card`
+
+## Capability boundaries
+
+- Message edits are text-only, capped at five, and expire after 15 minutes.
+- App-card updates visually replace the card but return a new message id; use
+  that new id for the next update and serialize redraws.
+- Interactive app cards require the named Messages extension to be installed.
+  A static layout/preview can render without it.
+- Native polls are iMessage-only and require an existing chat. Apple polls
+  have no title, so the plugin sends the question immediately before them.
+- LINQ publishes poll lifecycle/vote webhook event names but does not yet
+  publish typed poll-event payload models in its official SDK. The plugin
+  acknowledges and logs those events; the agent reads the tally when asked or
+  on the next conversational turn.
+- Custom Unicode emoji reactions are supported. Outbound sticker reactions
+  and Genmoji assets are not exposed by the documented API.
+- Location requests work only in 1:1 iMessage chats and always display Apple's
+  consent prompt. Location reads expose only data the participant shared.
+
 ## Compatibility notes
 
 - **Webhook payloads.** New registrations pin the current `2026-02-03` payload
@@ -212,10 +282,8 @@ runtime.
   `reconciled_at` after service recovery. The plugin acknowledges those events
   but intentionally does not dispatch them to Hermes, preventing stale
   automatic replies.
-- **Outbound media.** Linq sends media by **public URL**, not multipart upload,
-  so `send_image` forwards a URL and the standalone/cron path skips local files
-  with a logged note. If your Linq plan offers an upload endpoint, wire it into
-  `LinqClient.send_message`.
+- **Outbound media.** Public URLs are sent directly. Local generated files are
+  uploaded through LINQ's presigned attachment flow before delivery.
 - **Webhook signatures.** Current deliveries use Standard Webhooks
   (`webhook-id`, `webhook-timestamp`, and `webhook-signature`). LINQ also sends
   deprecated `X-Webhook-*` headers, which remain supported for existing

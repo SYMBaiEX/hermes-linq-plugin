@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest import mock
 from urllib.parse import unquote
 
 
@@ -30,14 +31,20 @@ class _PlatformConfig:
 
 
 class _SendResult:
-    def __init__(self, success, message_id=None, error=None, retryable=False):
+    def __init__(
+        self, success, message_id=None, error=None, retryable=False, raw_response=None
+    ):
         self.success = success
         self.message_id = message_id
         self.error = error
         self.retryable = retryable
+        self.raw_response = raw_response
 
 
 class _BasePlatformAdapter:
+    def build_source(self, **kwargs):
+        return kwargs
+
     async def send_multiple_images(
         self, chat_id, images, metadata=None, human_delay=0.0
     ):
@@ -57,7 +64,12 @@ class _BasePlatformAdapter:
                     image_url=image_url,
                     caption=alt_text or None,
                     metadata=metadata,
-                )
+        )
+
+
+class _MessageEvent:
+    def __init__(self, **kwargs):
+        self.__dict__.update(kwargs)
 
 
 def _load_adapter_module():
@@ -72,7 +84,7 @@ def _load_adapter_module():
     gateway_config.Platform = _Platform
     gateway_config.PlatformConfig = _PlatformConfig
     gateway_base.BasePlatformAdapter = _BasePlatformAdapter
-    gateway_base.MessageEvent = type("MessageEvent", (), {})
+    gateway_base.MessageEvent = _MessageEvent
     gateway_base.MessageType = type("MessageType", (), {"TEXT": "text", "PHOTO": "photo"})
     gateway_base.SendResult = _SendResult
     sys.modules.update(
@@ -100,14 +112,26 @@ class _FakeLinqClient:
     def __init__(self):
         self.uploads = []
         self.messages = []
+        self.edits = []
+        self.voice_memos = []
+        self.upload_options = []
 
-    async def upload_attachment(self, path):
+    async def upload_attachment(self, path, **kwargs):
         self.uploads.append(path)
+        self.upload_options.append(kwargs)
         return "att-generated"
 
     async def send_message(self, chat_id, **kwargs):
         self.messages.append((chat_id, kwargs))
         return {"message_id": "msg-generated"}
+
+    async def edit_message(self, message_id, text):
+        self.edits.append((message_id, text))
+        return {"id": message_id}
+
+    async def send_voice_memo(self, chat_id, **kwargs):
+        self.voice_memos.append((chat_id, kwargs))
+        return {"voice_memo": {"id": "voice-1"}}
 
 
 class GeneratedImageDeliveryTest(unittest.IsolatedAsyncioTestCase):
@@ -151,6 +175,120 @@ class GeneratedImageDeliveryTest(unittest.IsolatedAsyncioTestCase):
             [r"C:\Users\austi\generated image.png"],
         )
         self.assertEqual(len(self.client.messages), 1)
+
+    async def test_edit_message_uses_native_edit_and_enforces_limit(self):
+        for index in range(5):
+            result = await self.instance.edit_message(
+                "chat-1", "msg-progress", f"step {index}"
+            )
+            self.assertTrue(result.success)
+
+        exhausted = await self.instance.edit_message(
+            "chat-1", "msg-progress", "one edit too many"
+        )
+
+        self.assertFalse(exhausted.success)
+        self.assertEqual(len(self.client.edits), 5)
+
+    async def test_send_voice_uploads_native_voice_memo(self):
+        with mock.patch.object(adapter.os.path, "getsize", return_value=1024):
+            result = await self.instance.send_voice(
+                "chat-1", r"C:\Users\austi\speech.m4a"
+            )
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "voice-1")
+        self.assertEqual(self.client.uploads, [r"C:\Users\austi\speech.m4a"])
+        self.assertEqual(
+            self.client.voice_memos,
+            [("chat-1", {"attachment_id": "att-generated"})],
+        )
+
+    async def test_send_voice_rejects_oversized_file_before_upload(self):
+        with mock.patch.object(
+            adapter.os.path,
+            "getsize",
+            return_value=adapter._MAX_VOICE_MEMO_BYTES + 1,
+        ):
+            result = await self.instance.send_voice(
+                "chat-1", r"C:\Users\austi\too-large.m4a"
+            )
+
+        self.assertFalse(result.success)
+        self.assertFalse(result.retryable)
+        self.assertIn("10 MB", result.error)
+        self.assertEqual(self.client.uploads, [])
+
+    def test_standalone_media_item_normalizes_tuple_and_file_uri(self):
+        path, is_voice = adapter._standalone_media_item(
+            ("file:///tmp/voice%20memo.m4a", True)
+        )
+
+        self.assertEqual(path, os.path.normpath("/tmp/voice memo.m4a"))
+        self.assertTrue(is_voice)
+
+    def test_standalone_voice_size_check_rejects_before_upload(self):
+        with mock.patch.object(
+            adapter.os.path,
+            "getsize",
+            return_value=adapter._MAX_VOICE_MEMO_BYTES + 1,
+        ):
+            with self.assertRaisesRegex(ValueError, "10 MB"):
+                adapter._ensure_voice_memo_size("/tmp/too-large.m4a")
+
+    async def test_send_document_uploads_with_user_facing_filename(self):
+        result = await self.instance.send_document(
+            "chat-1",
+            r"C:\Users\austi\report.pdf",
+            caption="Your report",
+            file_name="report.pdf",
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(self.client.upload_options[-1], {"filename": "report.pdf"})
+        self.assertEqual(
+            self.client.messages[-1][1],
+            {
+                "text": "Your report",
+                "attachment_id": "att-generated",
+                "reply_to_message_id": None,
+            },
+        )
+
+    async def test_send_video_uploads_local_file(self):
+        result = await self.instance.send_video(
+            "chat-1", r"C:\Users\austi\clip.mp4", caption="A clip"
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(self.client.uploads[-1], r"C:\Users\austi\clip.mp4")
+
+    async def test_reaction_event_becomes_agent_input(self):
+        captured = []
+
+        async def capture(event):
+            captured.append(event)
+
+        self.instance.handle_message = capture
+        await self.instance._dispatch_reaction(
+            {
+                "event_id": "event-1",
+                "created_at": "2026-08-05T12:00:00Z",
+                "data": {
+                    "chat_id": "chat-1",
+                    "message_id": "msg-1",
+                    "from": "+15550000000",
+                    "is_from_me": False,
+                    "reaction_type": "custom",
+                    "custom_emoji": "🎮",
+                },
+            },
+            "reaction.added",
+        )
+
+        self.assertEqual(len(captured), 1)
+        self.assertIn("🎮", captured[0].text)
+        self.assertEqual(captured[0].reply_to_message_id, "msg-1")
 
 
 if __name__ == "__main__":
