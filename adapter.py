@@ -27,6 +27,7 @@ Configuration precedence is env var → ``config.yaml`` (``platforms.linq.extra`
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -56,7 +57,7 @@ from gateway.platforms.base import (
 
 from . import auth as linq_auth
 from . import signing
-from .linq_api import DEFAULT_API_BASE, LinqClient, local_media_path
+from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
 logger = logging.getLogger(__name__)
 
@@ -701,10 +702,23 @@ class LinqAdapter(BasePlatformAdapter):
         text = (content or "")[: self.MAX_MESSAGE_LENGTH]
         if not text:
             return SendResult(success=False, error="Linq cannot edit a message to empty text")
-        try:
-            result = await self._client.edit_message(message_id, text)
-        except Exception as exc:
-            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        for attempt in range(3):
+            try:
+                result = await self._client.edit_message(message_id, text)
+                break
+            except Exception as exc:
+                # A freshly accepted message may remain queued for a fraction
+                # of a second. LINQ reports that race as error 3006/HTTP 500;
+                # retrying the idempotent text edit after a short delay works
+                # once the message reaches the sent state.
+                if _is_edit_not_ready(exc) and attempt < 2:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                return SendResult(
+                    success=False,
+                    error=str(exc),
+                    retryable=_is_retryable(exc),
+                )
         edit_counts[message_id] = count + 1
         if len(edit_counts) > _DEDUP_MAX_SIZE:
             edit_counts.pop(next(iter(edit_counts)), None)
@@ -877,6 +891,17 @@ def _response_message_id(result: Dict[str, Any]) -> Optional[str]:
 def _is_retryable(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(token in text for token in ("connecterror", "connectionerror", "connecttimeout"))
+
+
+def _is_edit_not_ready(exc: Exception) -> bool:
+    """Recognize LINQ's transient queued-message edit race."""
+    if not isinstance(exc, LinqApiError) or exc.status != 500:
+        return False
+    try:
+        body = json.loads(exc.body)
+        return int((body.get("error") or {}).get("code")) == 3006
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
 
 
 # ---------------------------------------------------------------------------
