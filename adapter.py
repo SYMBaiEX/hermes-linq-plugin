@@ -17,8 +17,9 @@ Inbound:
 
 Outbound:
     Linq exposes a public REST API, so — unlike Photon — there is no Node
-    sidecar.  Every ``send`` / ``send_image`` / ``send_typing`` call is a
-    direct ``httpx`` request to ``https://api.linqapp.com/api/partner/v3``.
+    sidecar.  Every ``send`` / ``send_image`` / ``send_image_file`` /
+    ``send_typing`` call is a direct ``httpx`` request to
+    ``https://api.linqapp.com/api/partner/v3``.
 
 Configuration precedence is env var → ``config.yaml`` (``platforms.linq.extra``)
 → ``~/.hermes/auth.json``, matching every other Hermes platform.
@@ -525,6 +526,67 @@ class LinqAdapter(BasePlatformAdapter):
         except Exception as exc:
             return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
         return SendResult(success=True, message_id=result.get("message_id"))
+
+    async def send_image_file(
+        self,
+        chat_id: str,
+        image_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> SendResult:
+        """Upload a local image through Linq's native attachment API.
+
+        Current Hermes routes generated ``file://`` images through this hook,
+        not ``send_image``.  Delegating to the same upload implementation keeps
+        URL and local-file delivery behavior consistent while accepting future
+        host keyword arguments through ``**kwargs``.
+        """
+        return await self.send_image(
+            chat_id=chat_id,
+            image_url=image_path,
+            caption=caption,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+
+    async def send_multiple_images(
+        self,
+        chat_id: str,
+        images: List["tuple[str, str]"],
+        metadata: Optional[Dict[str, Any]] = None,
+        human_delay: float = 0.0,
+    ) -> None:
+        """Deduplicate a Hermes image batch before native delivery.
+
+        Hermes can surface one generated image both as an explicit ``MEDIA``
+        attachment and as a bare local path.  The host combines those sources
+        into one batch, so suppress exact duplicate URLs here to avoid sending
+        the same iMessage attachment twice.
+        """
+        from urllib.parse import unquote
+
+        unique: List["tuple[str, str]"] = []
+        seen: set[str] = set()
+        for image_url, alt_text in images:
+            value = str(image_url)
+            if value.lower().startswith("file://"):
+                key = "file:" + os.path.normcase(os.path.normpath(unquote(value[7:])))
+            else:
+                key = "url:" + value
+            if key in seen:
+                logger.info("[linq] suppressing duplicate image in outbound batch")
+                continue
+            seen.add(key)
+            unique.append((image_url, alt_text))
+
+        await super().send_multiple_images(
+            chat_id=chat_id,
+            images=unique,
+            metadata=metadata,
+            human_delay=human_delay,
+        )
 
     async def send_animation(
         self,

@@ -40,6 +40,12 @@ class LocalMediaPathTest(unittest.TestCase):
                 linq_api.local_media_path("file://media-server/share/generated.png"),
                 r"\\media-server\share\generated.png",
             )
+            self.assertEqual(
+                linq_api.local_media_path(
+                    "file://C%3A%5CUsers%5Causti%5Cgenerated%20image.png"
+                ),
+                r"C:\Users\austi\generated image.png",
+            )
 
     def test_leaves_plain_paths_and_https_urls_unchanged(self):
         for source in (r"C:\generated\image.png", "https://cdn.example.com/image.png"):
