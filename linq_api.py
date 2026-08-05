@@ -59,10 +59,14 @@ def local_media_path(source: str) -> str:
         return value
 
     path = unquote(parsed.path)
-    host = parsed.netloc
+    host = unquote(parsed.netloc)
     if os.name == "nt":
         if host and host.lower() != "localhost":
-            if len(host) == 2 and host[1] == ":":
+            # Hermes currently constructs local image URIs as
+            # ``file://`` + ``quote(windows_path)``.  That places the entire
+            # encoded drive path in netloc rather than just ``C:``; accept
+            # both that form and conventional ``file://C:/...`` URIs.
+            if len(host) >= 2 and host[1] == ":":
                 path = f"{host}{path}"
             else:
                 path = f"//{host}{path}"
