@@ -500,14 +500,28 @@ class LinqAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        # Linq accepts a public media URL directly — no local caching or
-        # sidecar needed (the key simplification over Photon's outbound path).
+        # Linq fetches media itself, so a public URL is passed straight
+        # through.  Locally generated images (the common case for agent
+        # output) have no public URL — those are uploaded via Linq's
+        # attachments API first and sent by attachment_id.
         if self._client is None:
             return SendResult(success=False, error="Linq adapter not connected")
         try:
-            result = await self._client.send_message(
-                chat_id, text=caption or None, media_url=image_url, reply_to_message_id=reply_to
-            )
+            if str(image_url).lower().startswith(("http://", "https://")):
+                result = await self._client.send_message(
+                    chat_id, text=caption or None, media_url=image_url, reply_to_message_id=reply_to
+                )
+            else:
+                path = image_url[7:] if image_url.startswith("file://") else image_url
+                attachment_id = await self._client.upload_attachment(path)
+                result = await self._client.send_message(
+                    chat_id,
+                    text=caption or None,
+                    attachment_id=attachment_id,
+                    reply_to_message_id=reply_to,
+                )
+        except OSError as exc:
+            return SendResult(success=False, error=f"cannot read image {image_url}: {exc}")
         except Exception as exc:
             return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
         return SendResult(success=True, message_id=result.get("message_id"))
@@ -584,15 +598,17 @@ async def _standalone_send(
             if message:
                 result = await client.send_message(chat_id, text=message[:_MAX_MESSAGE_LENGTH])
                 last_id = result.get("message_id")
-            # Local media files can't be forwarded: Linq sends media by public
-            # URL, not multipart upload.  Note the omission rather than failing
-            # the whole delivery.
-            if media_files:
-                logger.warning(
-                    "[linq] standalone send skipped %d local media file(s) — "
-                    "Linq sends media by URL, not file upload",
-                    len(media_files),
-                )
+            # Local media is uploaded through Linq's attachments API.  A bad
+            # file logs and is skipped rather than failing the whole delivery.
+            for media_path in media_files or []:
+                try:
+                    attachment_id = await client.upload_attachment(str(media_path))
+                    result = await client.send_message(chat_id, attachment_id=attachment_id)
+                    last_id = result.get("message_id")
+                except Exception as exc:
+                    logger.warning(
+                        "[linq] standalone media send failed for %s: %s", media_path, exc
+                    )
         return {"success": True, "message_id": last_id}
     except Exception as exc:
         return {"error": f"Linq standalone send failed: {exc}"}
