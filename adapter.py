@@ -196,7 +196,7 @@ class LinqAdapter(BasePlatformAdapter):
 
     # -- Connection lifecycle ---------------------------------------------
 
-    async def connect(self) -> bool:
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not AIOHTTP_AVAILABLE:
             self._set_fatal_error(
                 "MISSING_DEP", "aiohttp not installed. Run: pip install aiohttp", retryable=False
