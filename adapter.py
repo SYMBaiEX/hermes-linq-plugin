@@ -318,15 +318,6 @@ class LinqAdapter(BasePlatformAdapter):
                 "message.read",
                 "message.failed",
                 "message.edited",
-                "poll.received",
-                "poll.failed",
-                "poll.sent",
-                "poll.delivered",
-                "poll.read",
-                "poll.updated",
-                "poll.vote.added",
-                "poll.vote.removed",
-                "poll.reaction.added",
             }:
                 data = payload.get("data") or {}
                 logger.debug(
