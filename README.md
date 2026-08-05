@@ -261,10 +261,9 @@ The currently registered model tools are:
   A static layout/preview can render without it.
 - Native polls are iMessage-only and require an existing chat. Apple polls
   have no title, so the plugin sends the question immediately before them.
-- LINQ publishes poll lifecycle/vote webhook event names but does not yet
-  publish typed poll-event payload models in its official SDK. The plugin
-  acknowledges and logs those events; the agent reads the tally when asked or
-  on the next conversational turn.
+- LINQ's current canonical webhook-event list does not include poll-vote or
+  poll-update events. The agent reads the authoritative tally when asked or on
+  the next conversational turn; a vote alone cannot wake the agent yet.
 - Custom Unicode emoji reactions are supported. Outbound sticker reactions
   and Genmoji assets are not exposed by the documented API.
 - Location requests work only in 1:1 iMessage chats and always display Apple's
