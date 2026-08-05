@@ -224,7 +224,7 @@ class GeneratedImageDeliveryTest(unittest.IsolatedAsyncioTestCase):
             ("file:///tmp/voice%20memo.m4a", True)
         )
 
-        self.assertEqual(path, "/tmp/voice memo.m4a")
+        self.assertEqual(path, os.path.normpath("/tmp/voice memo.m4a"))
         self.assertTrue(is_voice)
 
     def test_standalone_voice_size_check_rejects_before_upload(self):
