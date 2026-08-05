@@ -55,7 +55,7 @@ from gateway.platforms.base import (
 
 from . import auth as linq_auth
 from . import signing
-from .linq_api import DEFAULT_API_BASE, LinqClient
+from .linq_api import DEFAULT_API_BASE, LinqClient, local_media_path
 
 logger = logging.getLogger(__name__)
 
@@ -512,7 +512,7 @@ class LinqAdapter(BasePlatformAdapter):
                     chat_id, text=caption or None, media_url=image_url, reply_to_message_id=reply_to
                 )
             else:
-                path = image_url[7:] if image_url.startswith("file://") else image_url
+                path = local_media_path(image_url)
                 attachment_id = await self._client.upload_attachment(path)
                 result = await self._client.send_message(
                     chat_id,
