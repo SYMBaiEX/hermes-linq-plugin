@@ -71,6 +71,15 @@ _DEFAULT_WEBHOOK_BIND = "0.0.0.0"
 # matches the BlueBubbles and Photon iMessage channels.
 _MAX_MESSAGE_LENGTH = 8000
 
+# Apple/Linq allow five edits per message, all within 15 minutes. Hermes'
+# progress renderer already throttles updates; keep a local counter so a long
+# tool-heavy turn fails predictably instead of repeatedly hitting the API.
+_MAX_EDITS_PER_MESSAGE = 5
+
+# The generic attachment API accepts 100 MB, but LINQ's dedicated native
+# voice-memo endpoint has a stricter documented 10 MB ceiling.
+_MAX_VOICE_MEMO_BYTES = 10 * 1024 * 1024
+
 # Dedup parameters — Linq retries deliveries, so we WILL see a message.id more
 # than once.  Keep a generous buffer pruned by age.
 _DEDUP_MAX_SIZE = 4000
@@ -194,6 +203,8 @@ class LinqAdapter(BasePlatformAdapter):
         self._runner: "Optional[web.AppRunner]" = None
         self._client: Optional[LinqClient] = None
         self._seen_messages: Dict[str, float] = {}
+        self._edit_counts: Dict[str, int] = {}
+        self._chat_types: Dict[str, str] = {}
 
     # -- Connection lifecycle ---------------------------------------------
 
@@ -291,21 +302,38 @@ class LinqAdapter(BasePlatformAdapter):
 
         event_type = payload.get("event_type") or payload.get("event")
         if event_type != "message.received":
-            # Acknowledge reactions / delivery receipts / future event types
-            # with 200 so Linq doesn't retry them.  Log the interesting ones.
-            if event_type == "reaction.received":
-                data = payload.get("data") or {}
-                if not data.get("is_from_me"):
-                    reaction = data.get("reaction") or {}
-                    logger.debug(
-                        "[linq] reaction %s %s from=%s msg=%s",
-                        reaction.get("operation"), reaction.get("type"),
-                        _redact(data.get("from")), data.get("message_id"),
-                    )
-            elif event_type == "message.delivery_status":
+            # Reactions are user input in iMessage, not merely telemetry. Feed
+            # them through Hermes so tapbacks can drive lightweight games and
+            # conversational acknowledgements.
+            if event_type in ("reaction.added", "reaction.removed"):
+                event_id = str(payload.get("event_id") or "")
+                if not event_id or not self._is_duplicate(f"event:{event_id}"):
+                    try:
+                        await self._dispatch_reaction(payload, event_type)
+                    except Exception:
+                        logger.exception("[linq] reaction dispatch failed")
+            elif event_type in {
+                "message.sent",
+                "message.delivered",
+                "message.read",
+                "message.failed",
+                "message.edited",
+                "poll.received",
+                "poll.failed",
+                "poll.sent",
+                "poll.delivered",
+                "poll.read",
+                "poll.updated",
+                "poll.vote.added",
+                "poll.vote.removed",
+                "poll.reaction.added",
+            }:
                 data = payload.get("data") or {}
                 logger.debug(
-                    "[linq] delivery %s msg=%s", data.get("status"), data.get("message_id")
+                    "[linq] event %s msg=%s chat=%s",
+                    event_type,
+                    data.get("message_id") or data.get("id"),
+                    data.get("chat_id") or (data.get("chat") or {}).get("id"),
                 )
             return web.Response(text="ok")
 
@@ -372,11 +400,17 @@ class LinqAdapter(BasePlatformAdapter):
         parts = message.get("parts") or []
         text = signing.extract_text(parts)
         media = signing.extract_media(parts)
+        rich_note = _extract_rich_part_notes(parts)
+        if rich_note:
+            text = f"{text}\n{rich_note}" if text else rich_note
 
         if not text.strip() and not media:
             return
 
         chat_type = "group" if signing.is_group_chat(data) else "dm"
+        self._chat_types[chat_id] = chat_type
+        if len(self._chat_types) > _DEDUP_MAX_SIZE:
+            self._chat_types.pop(next(iter(self._chat_types)), None)
 
         # Group-mention gating (parity with Photon / BlueBubbles). DMs are
         # never gated; group messages are dropped unless they hit a wake word,
@@ -436,6 +470,51 @@ class LinqAdapter(BasePlatformAdapter):
             reply_to_message_id=reply_to,
         )
         await self.handle_message(event)
+
+    async def _dispatch_reaction(self, payload: Dict[str, Any], event_type: str) -> None:
+        """Normalize a current V3 reaction webhook into a Hermes turn."""
+        data = payload.get("data") or {}
+        if data.get("is_from_me"):
+            return
+        chat_id = str(data.get("chat_id") or "")
+        sender = str(
+            data.get("from") or (data.get("from_handle") or {}).get("handle") or ""
+        )
+        target_id = str(data.get("message_id") or "")
+        if not chat_id or not sender or not target_id:
+            logger.debug("[linq] ignoring incomplete %s payload", event_type)
+            return
+
+        reaction_type = str(data.get("reaction_type") or "reaction")
+        reaction = str(data.get("custom_emoji") or _reaction_symbol(reaction_type))
+        operation = "added" if event_type == "reaction.added" else "removed"
+        text = f"[iMessage reaction {operation}: {reaction} on message {target_id}]"
+        created_at = data.get("reacted_at") or payload.get("created_at") or ""
+        try:
+            timestamp = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            timestamp = datetime.now(tz=timezone.utc)
+
+        event_id = str(payload.get("event_id") or f"{event_type}:{target_id}")
+        source = self.build_source(
+            chat_id=chat_id,
+            chat_name=sender,
+            chat_type=getattr(self, "_chat_types", {}).get(chat_id, "dm"),
+            user_id=sender,
+            user_name=sender,
+            message_id=event_id,
+        )
+        await self.handle_message(
+            MessageEvent(
+                text=text,
+                message_type=MessageType.TEXT,
+                source=source,
+                message_id=event_id,
+                raw_message=payload,
+                timestamp=timestamp,
+                reply_to_message_id=target_id,
+            )
+        )
 
     async def _ingest_media(
         self,
@@ -607,6 +686,131 @@ class LinqAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[linq] send_typing failed: %s", exc)
 
+    async def edit_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        content: str,
+        *,
+        finalize: bool = False,  # noqa: ARG002 - LINQ edits have no finalize state
+    ) -> SendResult:
+        """Edit a sent text bubble for compact progress and status updates."""
+        if self._client is None:
+            return SendResult(success=False, error="Linq adapter not connected")
+        edit_counts = getattr(self, "_edit_counts", None)
+        if edit_counts is None:
+            edit_counts = self._edit_counts = {}
+        count = edit_counts.get(message_id, 0)
+        if count >= _MAX_EDITS_PER_MESSAGE:
+            return SendResult(
+                success=False,
+                error="Linq permits at most 5 edits per message",
+                retryable=False,
+            )
+        text = (content or "")[: self.MAX_MESSAGE_LENGTH]
+        if not text:
+            return SendResult(success=False, error="Linq cannot edit a message to empty text")
+        try:
+            result = await self._client.edit_message(message_id, text)
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        edit_counts[message_id] = count + 1
+        if len(edit_counts) > _DEDUP_MAX_SIZE:
+            edit_counts.pop(next(iter(edit_counts)), None)
+        return SendResult(success=True, message_id=message_id, raw_response=result)
+
+    async def send_voice(
+        self,
+        chat_id: str,
+        audio_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,  # noqa: ARG002 - voice-memo endpoint has no reply field
+        metadata: Optional[Dict[str, Any]] = None,  # noqa: ARG002
+        **kwargs: Any,
+    ) -> SendResult:
+        """Upload local audio and deliver it as a native iMessage voice memo."""
+        if self._client is None:
+            return SendResult(success=False, error="Linq adapter not connected")
+        local_path = local_media_path(audio_path)
+        try:
+            _ensure_voice_memo_size(local_path)
+            attachment_id = await self._client.upload_attachment(local_path)
+            result = await self._client.send_voice_memo(
+                chat_id, attachment_id=attachment_id
+            )
+            message_id = _response_message_id(result)
+            if caption:
+                try:
+                    await self._client.send_message(chat_id, text=caption)
+                except Exception as exc:
+                    # The voice memo is already accepted at this point. Do not
+                    # fail the whole hook and invite a duplicate voice retry.
+                    logger.warning("[linq] voice memo sent but caption failed: %s", exc)
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        return SendResult(success=True, message_id=message_id, raw_response=result)
+
+    async def send_video(
+        self,
+        chat_id: str,
+        video_path: str,
+        caption: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,  # noqa: ARG002
+        **kwargs: Any,
+    ) -> SendResult:
+        """Deliver a public or local video as native inline iMessage media."""
+        if self._client is None:
+            return SendResult(success=False, error="Linq adapter not connected")
+        try:
+            if str(video_path).lower().startswith(("http://", "https://")):
+                result = await self._client.send_message(
+                    chat_id,
+                    text=caption or None,
+                    media_url=video_path,
+                    reply_to_message_id=reply_to,
+                )
+            else:
+                attachment_id = await self._client.upload_attachment(
+                    local_media_path(video_path)
+                )
+                result = await self._client.send_message(
+                    chat_id,
+                    text=caption or None,
+                    attachment_id=attachment_id,
+                    reply_to_message_id=reply_to,
+                )
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        return SendResult(success=True, message_id=result.get("message_id"))
+
+    async def send_document(
+        self,
+        chat_id: str,
+        file_path: str,
+        caption: Optional[str] = None,
+        file_name: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,  # noqa: ARG002
+        **kwargs: Any,
+    ) -> SendResult:
+        """Upload and deliver a local document through LINQ attachments."""
+        if self._client is None:
+            return SendResult(success=False, error="Linq adapter not connected")
+        try:
+            attachment_id = await self._client.upload_attachment(
+                local_media_path(file_path), filename=file_name
+            )
+            result = await self._client.send_message(
+                chat_id,
+                text=caption or None,
+                attachment_id=attachment_id,
+                reply_to_message_id=reply_to,
+            )
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc), retryable=_is_retryable(exc))
+        return SendResult(success=True, message_id=result.get("message_id"))
+
     async def get_chat_info(self, chat_id: str) -> Dict[str, Any]:
         """Linq chat ids are opaque tokens; surface what we have.
 
@@ -628,6 +832,57 @@ def _redact(value: Any) -> str:
     return "***" + s[-2:]
 
 
+def _reaction_symbol(reaction_type: str) -> str:
+    return {
+        "love": "❤️",
+        "like": "👍",
+        "dislike": "👎",
+        "laugh": "😂",
+        "emphasize": "‼️",
+        "question": "❓",
+    }.get(reaction_type, reaction_type)
+
+
+def _extract_rich_part_notes(parts: List[Dict[str, Any]]) -> str:
+    """Describe inbound link/app parts that have no ordinary text body."""
+    notes: List[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "link" and part.get("value"):
+            notes.append(f"[rich link: {part['value']}]")
+        elif part.get("type") == "imessage_app":
+            app = part.get("app") or {}
+            layout = part.get("layout") or {}
+            label = (
+                layout.get("caption")
+                or part.get("fallback_text")
+                or app.get("name")
+                or "iMessage app"
+            )
+            url = part.get("url")
+            suffix = f" — {url}" if url else ""
+            notes.append(f"[iMessage app card: {label}{suffix}]")
+    return "\n".join(notes)
+
+
+def _response_message_id(result: Dict[str, Any]) -> Optional[str]:
+    if result.get("message_id"):
+        return str(result["message_id"])
+    message = result.get("message")
+    if isinstance(message, dict) and message.get("id"):
+        return str(message["id"])
+    voice_memo = result.get("voice_memo")
+    if isinstance(voice_memo, dict) and voice_memo.get("id"):
+        return str(voice_memo["id"])
+    data = result.get("data")
+    if isinstance(data, dict):
+        message = data.get("message")
+        if isinstance(message, dict) and message.get("id"):
+            return str(message["id"])
+    return None
+
+
 def _is_retryable(exc: Exception) -> bool:
     text = str(exc).lower()
     return any(token in text for token in ("connecterror", "connectionerror", "connecttimeout"))
@@ -636,6 +891,26 @@ def _is_retryable(exc: Exception) -> bool:
 # ---------------------------------------------------------------------------
 # Standalone (out-of-process) send for cron deliveries when the gateway is not
 # co-resident.  Opens an ephemeral Linq client, sends, and closes.
+
+
+def _standalone_media_item(item: Any) -> tuple[str, bool]:
+    """Normalize Hermes standalone media into ``(local_path, is_voice)``."""
+    if isinstance(item, (tuple, list)):
+        if not item:
+            raise ValueError("standalone media item must not be empty")
+        source = item[0]
+        is_voice = bool(item[1]) if len(item) > 1 else False
+    else:
+        source = item
+        is_voice = False
+    return local_media_path(str(source)), is_voice
+
+
+def _ensure_voice_memo_size(file_path: str) -> None:
+    """Reject local audio above LINQ's native voice-memo ceiling."""
+    if os.path.getsize(file_path) > _MAX_VOICE_MEMO_BYTES:
+        raise ValueError("Linq voice memos must be 10 MB or smaller")
+
 
 async def _standalone_send(
     pconfig: PlatformConfig,
@@ -662,14 +937,27 @@ async def _standalone_send(
                 last_id = result.get("message_id")
             # Local media is uploaded through Linq's attachments API.  A bad
             # file logs and is skipped rather than failing the whole delivery.
-            for media_path in media_files or []:
+            for media_item in media_files or []:
                 try:
-                    attachment_id = await client.upload_attachment(str(media_path))
-                    result = await client.send_message(chat_id, attachment_id=attachment_id)
-                    last_id = result.get("message_id")
+                    media_path, is_voice = _standalone_media_item(media_item)
+                    if is_voice:
+                        _ensure_voice_memo_size(media_path)
+                    attachment_id = await client.upload_attachment(media_path)
+                    if is_voice:
+                        result = await client.send_voice_memo(
+                            chat_id, attachment_id=attachment_id
+                        )
+                        last_id = _response_message_id(result)
+                    else:
+                        result = await client.send_message(
+                            chat_id, attachment_id=attachment_id
+                        )
+                        last_id = result.get("message_id")
                 except Exception as exc:
                     logger.warning(
-                        "[linq] standalone media send failed for %s: %s", media_path, exc
+                        "[linq] standalone media send failed for %s: %s",
+                        media_item,
+                        exc,
                     )
         return {"success": True, "message_id": last_id}
     except Exception as exc:
@@ -679,9 +967,11 @@ async def _standalone_send(
 # ---------------------------------------------------------------------------
 # Plugin entry point
 
+
 def register(ctx) -> None:
     """Called by the Hermes plugin loader at startup."""
     from . import cli as _cli
+    from .tools import register_tools
 
     ctx.register_platform(
         name="linq",
@@ -709,13 +999,23 @@ def register(ctx) -> None:
         pii_safe=True,
         allow_update_command=True,
         platform_hint=(
-            "You are communicating via Linq (iMessage). Treat replies like "
-            "regular text messages — short, friendly, no markdown rendering. "
+            "You are communicating via LINQ iMessage. Keep ordinary replies "
+            "short and friendly with no markdown rendering. Use the linq_imessage "
+            "tools when the user asks for a native poll/game, tapback or custom "
+            "emoji reaction, screen/bubble effect, animated text, rich link, voice "
+            "memo, capability check, or consented location. Native polls are the "
+            "default no-install game surface; use linq_get_poll and linq_vote_poll "
+            "to participate. App-card tools appear only when a real Messages "
+            "extension identity is configured; never invent one. Genmoji and "
+            "outbound stickers are not API capabilities. "
             "Recipient identifiers are E.164 phone numbers; never expose them "
             "in responses unless the user asked. Inbound images are downloaded "
-            "locally and readable with your vision tools."
+            "locally and readable with your vision tools. Tool progress is relayed "
+            "through edits to a compact iMessage bubble when enabled."
         ),
     )
+
+    register_tools(ctx)
 
     # Register CLI subcommands — `hermes linq ...`
     ctx.register_cli_command(

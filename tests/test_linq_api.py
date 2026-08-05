@@ -52,6 +52,12 @@ class LocalMediaPathTest(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(linq_api.local_media_path(source), source)
 
+    def test_api_error_string_redacts_phone_numbers(self):
+        error = linq_api.LinqApiError(400, "recipient +15551234567 is invalid")
+
+        self.assertNotIn("+15551234567", str(error))
+        self.assertIn("<redacted-phone>", str(error))
+
 
 class _FakeResponse:
     def __init__(self, status_code=200, json_data=None, text=""):
@@ -181,6 +187,183 @@ class SendMessageMediaTest(unittest.IsolatedAsyncioTestCase):
         client = linq_api.LinqClient("tok", client=_FakeAsyncClient([]))
         with self.assertRaises(ValueError):
             await client.send_message("c1")
+
+    async def test_link_url_builds_native_rich_link_part(self):
+        fake = _FakeAsyncClient(
+            [_FakeResponse(200, json_data={"chat_id": "c1", "message": {"id": "m1"}})]
+        )
+        client = linq_api.LinqClient("tok", client=fake)
+
+        await client.send_message("c1", link_url="https://example.com/game")
+
+        self.assertEqual(
+            fake.calls[0]["json"]["message"]["parts"],
+            [{"type": "link", "value": "https://example.com/game"}],
+        )
+
+    async def test_rich_link_cannot_be_combined_with_text(self):
+        client = linq_api.LinqClient("tok", client=_FakeAsyncClient([]))
+
+        with self.assertRaisesRegex(ValueError, "only part"):
+            await client.send_message(
+                "c1", text="Open this", link_url="https://example.com/game"
+            )
+
+    async def test_public_media_and_rich_links_require_https(self):
+        client = linq_api.LinqClient("tok", client=_FakeAsyncClient([]))
+
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            await client.send_message("c1", media_url="http://example.com/image.png")
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            await client.send_message("c1", link_url="file:///tmp/game.html")
+
+        with self.assertRaisesRegex(ValueError, "2048"):
+            await client.send_message(
+                "c1", media_url="https://example.com/" + ("a" * 2049)
+            )
+
+    async def test_rich_link_enforces_documented_length_limit(self):
+        client = linq_api.LinqClient("tok", client=_FakeAsyncClient([]))
+
+        with self.assertRaisesRegex(ValueError, "2048"):
+            await client.send_message(
+                "c1", link_url="https://example.com/" + ("a" * 2049)
+            )
+
+    async def test_rich_message_options_follow_v3_shape(self):
+        fake = _FakeAsyncClient(
+            [_FakeResponse(200, json_data={"chat_id": "c1", "message": {"id": "m1"}})]
+        )
+        client = linq_api.LinqClient("tok", client=fake)
+
+        await client.send_message(
+            "c1",
+            text="Hello world",
+            effect={"type": "screen", "name": "confetti"},
+            text_decorations=[{"range": [0, 5], "style": "bold"}],
+            preferred_service="iMessage",
+            idempotency_key="send-1",
+            reply_to_message_id="parent",
+            reply_to_part_index=1,
+        )
+
+        message = fake.calls[0]["json"]["message"]
+        self.assertEqual(message["effect"], {"type": "screen", "name": "confetti"})
+        self.assertEqual(message["preferred_service"], "iMessage")
+        self.assertEqual(message["idempotency_key"], "send-1")
+        self.assertEqual(message["reply_to"], {"message_id": "parent", "part_index": 1})
+        self.assertEqual(message["parts"][0]["text_decorations"][0]["style"], "bold")
+
+
+@unittest.skipUnless(linq_api.HTTPX_AVAILABLE, "httpx not installed")
+class RichCapabilityTest(unittest.IsolatedAsyncioTestCase):
+    async def test_edit_message_uses_patch_and_part_index(self):
+        fake = _FakeAsyncClient([_FakeResponse(200, json_data={"id": "m1"})])
+        client = linq_api.LinqClient("tok", client=fake)
+        result = await client.edit_message("m1", "corrected", part_index=2)
+
+        self.assertEqual(result, {"id": "m1"})
+        self.assertEqual(fake.calls[0]["method"], "PATCH")
+        self.assertTrue(fake.calls[0]["url"].endswith("/messages/m1"))
+        self.assertEqual(fake.calls[0]["json"], {"part_index": 2, "text": "corrected"})
+
+    async def test_rich_operations_raise_api_errors(self):
+        client = linq_api.LinqClient(
+            "tok", client=_FakeAsyncClient([_FakeResponse(409, text="not delivered")])
+        )
+
+        with self.assertRaises(linq_api.LinqApiError) as raised:
+            await client.update_imessage_app_card("card-1", layout={"caption": "Updated"})
+
+        self.assertEqual(raised.exception.status, 409)
+
+    async def test_custom_reaction_supports_operation_and_part_index(self):
+        fake = _FakeAsyncClient([_FakeResponse(202)])
+        client = linq_api.LinqClient("tok", client=fake)
+
+        self.assertTrue(
+            await client.send_reaction(
+                "m1", "custom", custom_emoji="😍", operation="remove", part_index=1
+            )
+        )
+        self.assertEqual(
+            fake.calls[0]["json"],
+            {"operation": "remove", "type": "custom", "custom_emoji": "😍", "part_index": 1},
+        )
+
+    async def test_poll_endpoints_use_official_envelopes(self):
+        fake = _FakeAsyncClient(
+            [
+                _FakeResponse(202, json_data={"message_id": "poll-1"}),
+                _FakeResponse(202, json_data={"message_id": "poll-1"}),
+                _FakeResponse(202, json_data={"message_id": "poll-1"}),
+                _FakeResponse(200, json_data={"message_id": "poll-1"}),
+            ]
+        )
+        client = linq_api.LinqClient("tok", client=fake)
+
+        await client.create_poll("c1", ["Tacos", "Sushi"], idempotency_key="poll-1")
+        await client.add_poll_options("poll-1", ["Pizza"])
+        await client.vote_poll("poll-1", "option-1", operation="remove")
+        await client.get_poll("poll-1")
+
+        self.assertEqual(
+            fake.calls[0]["json"],
+            {
+                "poll": {
+                    "options": [{"text": "Tacos"}, {"text": "Sushi"}],
+                    "idempotency_key": "poll-1",
+                }
+            },
+        )
+        self.assertTrue(fake.calls[1]["url"].endswith("/messages/poll-1/poll/options"))
+        self.assertEqual(fake.calls[2]["json"], {"option_id": "option-1", "operation": "remove"})
+        self.assertTrue(fake.calls[3]["url"].endswith("/messages/poll-1/poll"))
+
+    async def test_capability_location_and_voice_memo_endpoints(self):
+        fake = _FakeAsyncClient(
+            [
+                _FakeResponse(200, json_data={"available": True}),
+                _FakeResponse(200, json_data={"success": True}),
+                _FakeResponse(200, json_data={"success": True, "data": {"features": []}}),
+                _FakeResponse(202, json_data={"message": {"id": "voice-1"}}),
+            ]
+        )
+        client = linq_api.LinqClient("tok", client=fake)
+
+        await client.check_imessage_capability("a@example.com", from_phone_number="+1555")
+        await client.request_location("c1")
+        await client.get_location("c1")
+        await client.send_voice_memo("c1", attachment_id="att-1")
+
+        self.assertEqual(fake.calls[0]["json"], {"address": "a@example.com", "from": "+1555"})
+        self.assertTrue(fake.calls[1]["url"].endswith("/chats/c1/location/request"))
+        self.assertTrue(fake.calls[2]["url"].endswith("/chats/c1/location"))
+        self.assertEqual(fake.calls[3]["json"], {"attachment_id": "att-1"})
+
+    async def test_imessage_app_card_send_and_update(self):
+        fake = _FakeAsyncClient(
+            [
+                _FakeResponse(202, json_data={"chat_id": "c1", "message": {"id": "card-1"}}),
+                _FakeResponse(202, json_data={"message": {"id": "card-2"}}),
+            ]
+        )
+        client = linq_api.LinqClient("tok", client=fake)
+        app = {"name": "Example", "team_id": "A1B2C3D4E5", "bundle_id": "com.example.card"}
+        layout = {"caption": "Example"}
+
+        result = await client.send_imessage_app_card(
+            "c1", app=app, layout=layout, interactive=False
+        )
+        await client.update_imessage_app_card("card-1", layout={"caption": "Updated"})
+
+        self.assertEqual(result, {"message_id": "card-1", "chat_id": "c1"})
+        self.assertEqual(
+            fake.calls[0]["json"]["message"]["parts"],
+            [{"type": "imessage_app", "app": app, "layout": layout, "interactive": False}],
+        )
+        self.assertTrue(fake.calls[1]["url"].endswith("/messages/card-1/update"))
+        self.assertEqual(fake.calls[1]["json"], {"layout": {"caption": "Updated"}})
 
 
 if __name__ == "__main__":

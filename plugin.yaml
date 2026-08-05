@@ -1,7 +1,7 @@
 name: linq-platform
 label: Linq iMessage
 kind: platform
-version: 0.1.0
+version: 0.2.0
 description: >
   Linq iMessage gateway adapter for Hermes Agent. Sends and receives real
   iMessage "blue bubbles" through the hosted Linq partner API
@@ -68,4 +68,20 @@ optional_env:
   - name: LINQ_HOME_CHANNEL
     description: "Default Linq chat id for cron / notification delivery"
     prompt: "Home chat id"
+    password: false
+  - name: LINQ_IMESSAGE_APP_NAME
+    description: "Display name of a real, shipping Messages app extension (enables app-card tools)"
+    prompt: "Messages extension name"
+    password: false
+  - name: LINQ_IMESSAGE_APP_TEAM_ID
+    description: "10-character Apple team id for the Messages extension"
+    prompt: "Messages extension team id"
+    password: false
+  - name: LINQ_IMESSAGE_APP_BUNDLE_ID
+    description: "Bundle id of the Messages app extension"
+    prompt: "Messages extension bundle id"
+    password: false
+  - name: LINQ_IMESSAGE_APP_STORE_ID
+    description: "Optional numeric App Store id for the Messages app"
+    prompt: "Messages app App Store id"
     password: false
