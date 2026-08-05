@@ -113,6 +113,7 @@ class _FakeLinqClient:
         self.uploads = []
         self.messages = []
         self.edits = []
+        self.edit_failures = []
         self.voice_memos = []
         self.upload_options = []
 
@@ -127,6 +128,8 @@ class _FakeLinqClient:
 
     async def edit_message(self, message_id, text):
         self.edits.append((message_id, text))
+        if self.edit_failures:
+            raise self.edit_failures.pop(0)
         return {"id": message_id}
 
     async def send_voice_memo(self, chat_id, **kwargs):
@@ -189,6 +192,23 @@ class GeneratedImageDeliveryTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(exhausted.success)
         self.assertEqual(len(self.client.edits), 5)
+
+    async def test_edit_message_retries_transient_queued_message_race(self):
+        self.client.edit_failures.append(
+            adapter.LinqApiError(
+                500,
+                '{"error":{"code":3006,"message":"Cannot edit message"}}',
+            )
+        )
+
+        with mock.patch.object(adapter.asyncio, "sleep") as sleep:
+            result = await self.instance.edit_message(
+                "chat-1", "msg-progress", "now ready"
+            )
+
+        self.assertTrue(result.success)
+        self.assertEqual(len(self.client.edits), 2)
+        sleep.assert_awaited_once_with(0.5)
 
     async def test_send_voice_uploads_native_voice_memo(self):
         with mock.patch.object(adapter.os.path, "getsize", return_value=1024):
