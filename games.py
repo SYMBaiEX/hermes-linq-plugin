@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from html import escape
 from typing import Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -112,23 +113,34 @@ def decode_tic_tac_toe_url(value: str) -> GameState:
     return GameState(tuple(board), values["turn"])
 
 
+@lru_cache(maxsize=None)
+def _minimax_score(board: tuple[Optional[str], ...], turn: str) -> int:
+    """Memoized score for a valid immutable position (O maximizes, X minimizes)."""
+    position = GameState(board, turn)
+    if position.winner == "o":
+        return 1
+    if position.winner == "x":
+        return -1
+    if position.is_draw:
+        return 0
+    scores = [
+        _minimax_score(next_state.board, next_state.turn)
+        for next_state in (position.play(move) for move in position.legal_moves())
+    ]
+    return max(scores) if position.turn == "o" else min(scores)
+
+
 def optimal_o_move(state: GameState) -> int:
     """Return the first equally optimal O move; never select a losing line."""
     if state.is_finished or state.turn != "o":
         raise GameError("expected unfinished O turn")
-
-    def score(position: GameState) -> int:
-        if position.winner == "o":
-            return 1
-        if position.winner == "x":
-            return -1
-        if position.is_draw:
-            return 0
-        scores = [score(position.play(move)) for move in position.legal_moves()]
-        return max(scores) if position.turn == "o" else min(scores)
-
     moves = state.legal_moves()
-    return max(moves, key=lambda move: score(state.play(move)))
+
+    def score_move(move: int) -> int:
+        next_state = state.play(move)
+        return _minimax_score(next_state.board, next_state.turn)
+
+    return max(moves, key=score_move)
 
 
 def compact_board(state: GameState) -> str:
