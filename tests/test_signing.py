@@ -205,6 +205,22 @@ class ParsingTest(unittest.TestCase):
     def test_normalize_rejects_incomplete_current_payload(self):
         self.assertIsNone(signing.normalize_message_received_data({"id": "msg-3"}))
 
+    def test_normalize_current_payload_maps_group_flag(self):
+        dm = signing.normalize_message_received_data(_current_message_data())
+        group = signing.normalize_message_received_data(
+            _current_message_data(
+                chat={
+                    "id": "chat-3",
+                    "is_group": True,
+                    "owner_handle": {"handle": "+15550002222"},
+                },
+            )
+        )
+        self.assertFalse(dm["is_group"])
+        self.assertFalse(signing.is_group_chat(dm))
+        self.assertTrue(group["is_group"])
+        self.assertTrue(signing.is_group_chat(group))
+
     def test_extract_text_joins_text_parts(self):
         parts = [
             {"type": "text", "value": "hello"},

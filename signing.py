@@ -237,6 +237,7 @@ def normalize_message_received_data(raw: object) -> "Optional[dict]":
         "recipient_phone": recipient_phone if isinstance(recipient_phone, str) else "",
         "received_at": received_at,
         "is_from_me": raw.get("direction") == "outbound" or sender.get("is_me") is True,
+        "is_group": chat.get("is_group") is True,
         "service": service,
         "message": {
             "id": raw["id"],
@@ -247,16 +248,15 @@ def normalize_message_received_data(raw: object) -> "Optional[dict]":
 
 
 def is_group_chat(data: dict) -> bool:
-    """Heuristically classify an inbound Linq message as group vs. direct.
+    """Classify an inbound Linq message as group vs. direct.
 
-    Linq's Blue v3 ``message.received`` payload does not (in the documented
-    shape we mirror from the OpenClaw channel) carry an explicit chat-type
-    discriminator, so we look at the fields a group delivery is known to add:
-    an ``is_group`` flag, a ``group_id``/``group_name``, or a ``participants``
-    list with more than two members.  Everything else is treated as a DM.
-
-    NOTE: confirm against a live Linq group webhook and tighten if the real
-    payload exposes a first-class type field.
+    Current Linq ``message.received`` payloads carry a first-class
+    ``chat.is_group`` flag, which ``normalize_message_received_data`` maps to
+    ``is_group`` on the normalized contract.  Legacy payloads lack a chat-type
+    discriminator, so for those we fall back to the fields a group delivery is
+    known to add: an ``is_group`` flag, a ``group_id``/``group_name``, or a
+    ``participants`` list with more than two members.  Everything else is
+    treated as a DM.
     """
     if coerce_bool(data.get("is_group")):
         return True
