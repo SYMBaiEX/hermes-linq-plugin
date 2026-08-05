@@ -251,6 +251,14 @@ The currently registered model tools are:
 - `linq_create_poll`, `linq_get_poll`, `linq_add_poll_options`, and `linq_vote_poll`
 - `linq_check_imessage`, `linq_request_location`, and `linq_get_location`
 - `linq_send_app_card` (identity-gated) and `linq_update_app_card`
+- `linq_start_tic_tac_toe` and `linq_play_tic_tac_toe` (both identity-gated)
+
+Tic-tac-toe uses the public, versioned state URL
+`https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x`.
+The human plays X; Hermes plays deterministic optimal O moves. The page is a
+non-sensitive static fallback and intentionally has no authentication, no
+storage, and `no-store` security headers. Only the exact version-1 URL shape
+(`v`, nine-cell `board`, and `turn`) is accepted.
 
 ## Capability boundaries
 

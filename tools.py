@@ -13,6 +13,15 @@ import re
 from typing import Any, Dict, Optional, Tuple
 
 from . import auth as linq_auth
+from .games import (
+    GameError,
+    GameState,
+    decode_tic_tac_toe_url,
+    encode_tic_tac_toe_url,
+    optimal_o_move,
+    tic_tac_toe_fallback_text,
+    tic_tac_toe_layout,
+)
 from .linq_api import DEFAULT_API_BASE, HTTPX_AVAILABLE, LinqClient
 
 
@@ -402,6 +411,41 @@ async def _handle_update_app_card(args: Dict[str, Any], **_: Any) -> str:
     return _json_result({"success": True, "card": result})
 
 
+async def _send_tic_tac_toe_card(state: GameState) -> str:
+    session = _session()
+    app = _configured_app()
+    if app is None:
+        raise RuntimeError("No verified Messages extension identity is configured")
+    token, api_base = _client_config()
+    async with LinqClient(token, api_base=api_base) as client:
+        result = await client.send_imessage_app_card(
+            session["chat_id"],
+            app=app,
+            layout=tic_tac_toe_layout(state),
+            url=encode_tic_tac_toe_url(state),
+            # This stays a concise compatibility label, rather than a second
+            # ordinary-message reply that could downgrade the app experience.
+            fallback_text=tic_tac_toe_fallback_text(state),
+            interactive=True,
+        )
+    return _json_result({"success": True, "state_url": encode_tic_tac_toe_url(state), **result})
+
+
+async def _handle_start_tic_tac_toe(args: Dict[str, Any], **_: Any) -> str:
+    del args
+    return await _send_tic_tac_toe_card(GameState.empty())
+
+
+async def _handle_play_tic_tac_toe(args: Dict[str, Any], **_: Any) -> str:
+    value = str(args.get("state_url") or "").strip()
+    if not value:
+        raise ValueError("state_url is required")
+    state = decode_tic_tac_toe_url(value)
+    if state.is_finished or state.turn != "o":
+        raise GameError("state_url must be an unfinished O turn")
+    return await _send_tic_tac_toe_card(state.play(optimal_o_move(state)))
+
+
 _RICH_SCHEMA = {
     "description": "Send a deliberately rich iMessage in the current conversation. Use only when an effect, animated/styled text, or native rich-link preview adds value; ordinary replies should stay ordinary.",
     "parameters": {
@@ -531,6 +575,21 @@ _UPDATE_APP_SCHEMA = {
     },
 }
 
+_START_TIC_TAC_TOE_SCHEMA = {
+    "description": "Start a first-class Tic-Tac-Toe card in the current LINQ iMessage chat. The human is X and Hermes is O. Use only after the user asks to play.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+_PLAY_TIC_TAC_TOE_SCHEMA = {
+    "description": "Play Hermes' optimal O move from an inbound LINQ Tic-Tac-Toe state URL, then send the next interactive card. Use only for the exact tic-tac-toe URL received from the user.",
+    "parameters": {
+        "type": "object",
+        "properties": {"state_url": {"type": "string", "description": "Exact inbound https://linq.symbaiex.com/linq/apps/tic-tac-toe state URL."}},
+        "required": ["state_url"],
+        "additionalProperties": False,
+    },
+}
+
 
 def register_tools(ctx: Any) -> None:
     """Register LINQ tools with Hermes' global tool registry."""
@@ -547,6 +606,8 @@ def register_tools(ctx: Any) -> None:
         ("linq_send_voice_memo", _VOICE_SCHEMA, _handle_voice_memo, _tool_available, "🎙️"),
         ("linq_send_app_card", _SEND_APP_SCHEMA, _handle_send_app_card, _app_card_available, "🃏"),
         ("linq_update_app_card", _UPDATE_APP_SCHEMA, _handle_update_app_card, _tool_available, "🔄"),
+        ("linq_start_tic_tac_toe", _START_TIC_TAC_TOE_SCHEMA, _handle_start_tic_tac_toe, _app_card_available, "⭕"),
+        ("linq_play_tic_tac_toe", _PLAY_TIC_TAC_TOE_SCHEMA, _handle_play_tic_tac_toe, _app_card_available, "⭕"),
     )
     for name, schema, handler, check_fn, emoji in tools:
         ctx.register_tool(

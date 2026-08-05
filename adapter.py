@@ -56,6 +56,7 @@ from gateway.platforms.base import (
 )
 
 from . import auth as linq_auth
+from .games import GameError, TIC_TAC_TOE_URL, decode_tic_tac_toe_url, render_tic_tac_toe_html
 from . import signing
 from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
@@ -88,6 +89,13 @@ _DEDUP_WINDOW_SECONDS = 48 * 3600
 
 # Inbound media MIME prefixes we download to a local path for vision tooling.
 _IMAGE_PREFIXES = ("image/",)
+_TIC_TAC_TOE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -126,6 +134,21 @@ def _env_enablement() -> Optional[dict]:
     if phone:
         seeded["from_phone"] = phone
     return seeded
+
+
+async def _handle_tic_tac_toe_page(request: "web.Request") -> "web.Response":
+    """Render the public, URL-state-only fallback for the Messages extension."""
+    try:
+        query = request.rel_url.query_string
+        state = decode_tic_tac_toe_url(f"{TIC_TAC_TOE_URL}?{query}")
+    except GameError:
+        return web.Response(status=400, text="invalid game state", headers=_TIC_TAC_TOE_HEADERS)
+    return web.Response(
+        text=render_tic_tac_toe_html(state),
+        content_type="text/html",
+        charset="utf-8",
+        headers=_TIC_TAC_TOE_HEADERS,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +289,9 @@ class LinqAdapter(BasePlatformAdapter):
         app = web.Application()
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get("/healthz", lambda _req: web.Response(text="ok"))
+        # Public by design: this contains only an immutable, non-sensitive game
+        # state encoded in the URL and is rendered by the Messages extension.
+        app.router.add_get("/linq/apps/tic-tac-toe", _handle_tic_tac_toe_page)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._webhook_bind, self._webhook_port)
@@ -1021,7 +1047,10 @@ def register(ctx) -> None:
             "emoji reaction, screen/bubble effect, animated text, rich link, voice "
             "memo, capability check, or consented location. Native polls are the "
             "default no-install game surface; use linq_get_poll and linq_vote_poll "
-            "to participate. App-card tools appear only when a real Messages "
+            "to participate. For an inbound URL exactly matching "
+            "https://linq.symbaiex.com/linq/apps/tic-tac-toe, use "
+            "linq_play_tic_tac_toe; use linq_start_tic_tac_toe to start that "
+            "first-class game when requested. App-card tools appear only when a real Messages "
             "extension identity is configured; never invent one. Genmoji and "
             "outbound stickers are not API capabilities. "
             "Recipient identifiers are E.164 phone numbers; never expose them "
