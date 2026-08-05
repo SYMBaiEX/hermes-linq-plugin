@@ -35,6 +35,7 @@ package.__path__ = [str(ROOT)]
 sys.modules[PACKAGE] = package
 auth = _load_module("auth")
 linq_api = _load_module("linq_api")
+games = _load_module("games")
 
 gateway = types.ModuleType("gateway")
 session_context = types.ModuleType("gateway.session_context")
@@ -91,6 +92,10 @@ class _FakeClient:
                 ]
             }
         }
+
+    async def send_imessage_app_card(self, chat_id, **kwargs):
+        self.calls.append(("send_imessage_app_card", chat_id, kwargs))
+        return {"message_id": "game-card-1"}
 
 
 class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
@@ -173,6 +178,24 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await tools._handle_rich_message({"text": "nope"})
 
+    async def test_tic_tac_toe_start_and_play_send_strict_cards(self):
+        app = {"name": "Linq Games", "team_id": "ABCDEFGHIJ", "bundle_id": "com.example.games"}
+        with mock.patch.object(tools, "_configured_app", return_value=app):
+            started = json.loads(await tools._handle_start_tic_tac_toe({}))
+            played = json.loads(await tools._handle_play_tic_tac_toe({"state_url": "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=x--------&turn=o"}))
+
+        first, second = [instance.calls[0] for instance in _FakeClient.instances[-2:]]
+        self.assertEqual(first[0:2], ("send_imessage_app_card", "chat-current"))
+        self.assertEqual(first[2]["url"], "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x")
+        self.assertEqual(second[2]["url"], "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=x---o----&turn=x")
+        self.assertTrue(first[2]["interactive"])
+        self.assertEqual(started["message_id"], "game-card-1")
+        self.assertEqual(played["state_url"], second[2]["url"])
+
+    async def test_tic_tac_toe_rejects_wrong_turn_and_invalid_state(self):
+        with self.assertRaises(games.GameError):
+            await tools._handle_play_tic_tac_toe({"state_url": "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x"})
+
 
 class RegistrationTest(unittest.TestCase):
     def test_registers_async_tools_and_gates_app_cards(self):
@@ -184,11 +207,15 @@ class RegistrationTest(unittest.TestCase):
         names = {call["name"] for call in calls}
         self.assertIn("linq_create_poll", names)
         self.assertIn("linq_update_app_card", names)
+        self.assertIn("linq_start_tic_tac_toe", names)
+        self.assertIn("linq_play_tic_tac_toe", names)
         self.assertTrue(all(call["is_async"] for call in calls))
         app_call = next(call for call in calls if call["name"] == "linq_send_app_card")
         self.assertIs(app_call["check_fn"], tools._app_card_available)
         update_call = next(call for call in calls if call["name"] == "linq_update_app_card")
         self.assertIs(update_call["check_fn"], tools._tool_available)
+        game_call = next(call for call in calls if call["name"] == "linq_start_tic_tac_toe")
+        self.assertIs(game_call["check_fn"], tools._app_card_available)
 
 
 if __name__ == "__main__":

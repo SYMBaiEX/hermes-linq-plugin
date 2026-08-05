@@ -108,6 +108,41 @@ def _load_adapter_module():
 adapter = _load_adapter_module()
 
 
+class _GameRequest:
+    def __init__(self, rel_url):
+        self.rel_url = types.SimpleNamespace(query_string=rel_url.removeprefix("?"))
+
+
+class _GameResponse:
+    def __init__(self, *, status=200, text="", headers=None, **_kwargs):
+        self.status = status
+        self.body = text.encode("utf-8")
+        self.headers = headers or {}
+
+
+class TicTacToePageTest(unittest.IsolatedAsyncioTestCase):
+    async def test_page_renders_non_sensitive_state_with_security_headers(self):
+        with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
+            response = await adapter._handle_tic_tac_toe_page(
+                _GameRequest("?v=1&board=x--------&turn=o")
+            )
+
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("default-src 'none'", response.headers["Content-Security-Policy"])
+        self.assertIn(b"O&#x27;s turn", response.body)
+        self.assertNotIn(b"token", response.body.lower())
+
+    async def test_page_rejects_invalid_state(self):
+        with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
+            response = await adapter._handle_tic_tac_toe_page(
+                _GameRequest("?v=1&board=---------&turn=x&extra=1")
+            )
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+
 class _FakeLinqClient:
     def __init__(self):
         self.uploads = []
