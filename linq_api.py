@@ -12,6 +12,7 @@ Endpoints (base: ``https://api.linqapp.com/api/partner/v3``)::
     POST /chats/{chat_id}/typing        start a typing indicator
     POST /chats/{chat_id}/read          mark the chat read
     POST /messages/{message_id}/reactions   add/remove a tapback
+    POST /attachments                   presign an upload for a local file
     GET  /phonenumbers                  list the account's Linq numbers (probe)
 
 Auth is a bearer token (``LINQ_API_TOKEN``).
@@ -38,6 +39,9 @@ _RETRY_DELAY_MS = 500
 
 # Reactions Linq's tapback API understands.
 REACTION_TYPES = ("love", "like", "dislike", "laugh", "emphasize", "question")
+
+# Linq rejects attachment uploads above this documented limit.
+_MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024
 
 
 class LinqApiError(RuntimeError):
@@ -133,6 +137,7 @@ class LinqClient:
         *,
         text: Optional[str] = None,
         media_url: Optional[str] = None,
+        attachment_id: Optional[str] = None,
         reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, str]:
         """Send a message to a Linq chat. Returns ``{"message_id", "chat_id"}``."""
@@ -141,8 +146,10 @@ class LinqClient:
             parts.append({"type": "text", "value": text})
         if media_url:
             parts.append({"type": "media", "url": media_url})
+        if attachment_id:
+            parts.append({"type": "media", "attachment_id": attachment_id})
         if not parts:
-            raise ValueError("send_message requires text or media_url")
+            raise ValueError("send_message requires text, media_url, or attachment_id")
 
         message: Dict[str, Any] = {"parts": parts}
         if reply_to_message_id:
@@ -161,6 +168,57 @@ class LinqClient:
             "message_id": (msg or {}).get("id", "unknown") if isinstance(msg, dict) else "unknown",
             "chat_id": data.get("chat_id", chat_id) if isinstance(data, dict) else chat_id,
         }
+
+    async def upload_attachment(
+        self,
+        file_path: str,
+        *,
+        filename: Optional[str] = None,
+        content_type: Optional[str] = None,
+    ) -> str:
+        """Upload a local file via Linq's attachments API; return its ``attachment_id``.
+
+        Linq's message endpoint has no multipart upload — media is sent either
+        by public URL or by referencing a pre-uploaded attachment.  The upload
+        flow is: ``POST /attachments`` with file metadata for a presigned URL,
+        then PUT the raw bytes to that URL with the exact ``required_headers``
+        from the response (the URL is signed over them).
+        """
+        import mimetypes
+        import os
+
+        with open(file_path, "rb") as fh:
+            blob = fh.read()
+        if len(blob) > _MAX_ATTACHMENT_BYTES:
+            raise LinqApiError(413, f"attachment exceeds Linq's 100MB limit: {file_path}")
+        name = filename or os.path.basename(file_path) or "attachment"
+        mime = content_type or mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+        resp = await self._request(
+            "POST",
+            "/attachments",
+            json_body={"filename": name, "content_type": mime, "size_bytes": len(blob)},
+        )
+        if not resp.is_success:
+            raise LinqApiError(resp.status_code, _safe_text(resp))
+        data = _safe_json(resp)
+        attachment_id = data.get("attachment_id")
+        upload_url = data.get("upload_url")
+        if not attachment_id or not upload_url:
+            raise LinqApiError(resp.status_code, f"attachment create missing fields: {_safe_text(resp)}")
+
+        # Presigned PUT — no bearer auth, and the returned headers must be
+        # forwarded verbatim or the storage backend rejects the signature.
+        required = data.get("required_headers")
+        put = await self._client.request(
+            str(data.get("http_method") or "PUT"),
+            str(upload_url),
+            headers={str(k): str(v) for k, v in required.items()} if isinstance(required, dict) else None,
+            content=blob,
+        )
+        if not put.is_success:
+            raise LinqApiError(put.status_code, _safe_text(put))
+        return str(attachment_id)
 
     async def start_typing(self, chat_id: str) -> bool:
         return await self._fire_and_forget("POST", f"/chats/{_quote(chat_id)}/typing")
