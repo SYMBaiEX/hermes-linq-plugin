@@ -8,6 +8,7 @@ import sys
 import types
 import unittest
 from unittest import mock
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ sys.modules[PACKAGE] = package
 auth = _load_module("auth")
 linq_api = _load_module("linq_api")
 games = _load_module("games")
+experiences = _load_module("experiences")
 
 gateway = types.ModuleType("gateway")
 session_context = types.ModuleType("gateway.session_context")
@@ -96,6 +98,10 @@ class _FakeClient:
     async def send_imessage_app_card(self, chat_id, **kwargs):
         self.calls.append(("send_imessage_app_card", chat_id, kwargs))
         return {"message_id": "game-card-1"}
+
+    async def update_imessage_app_card(self, message_id, **kwargs):
+        self.calls.append(("update_imessage_app_card", message_id, kwargs))
+        return {"message_id": "game-card-2"}
 
 
 class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
@@ -196,6 +202,60 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(games.GameError):
             await tools._handle_play_tic_tac_toe({"state_url": "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x"})
 
+    async def test_experience_tools_scope_cards_to_current_chat_and_send_safe_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = tools.ExperienceStore(f"{directory}/party.sqlite", secret=b"x" * 32)
+            with mock.patch.object(tools, "_experience_store", return_value=store), mock.patch.object(tools, "_configured_app", return_value={"name": "Cards", "team_id": "ABCDEFGHIJ", "bundle_id": "com.example.cards"}):
+                started = json.loads(await tools._handle_start_experience({"kind": "pet", "data": {"name": "Mochi"}}))
+                card = started["experience"]
+                advanced = json.loads(await tools._handle_advance_experience({"experience_id": card["id"], "revision": 0, "action": {"type": "care"}}))
+                sent = json.loads(await tools._handle_send_experience_card({"experience_id": card["id"]}))
+                updated = json.loads(await tools._handle_update_experience_card({"experience_id": card["id"]}))
+                with mock.patch.dict(SESSION, {"HERMES_SESSION_CHAT_ID": "other-chat"}):
+                    with self.assertRaises(experiences.OwnershipDenied):
+                        await tools._handle_read_experience({"experience_id": card["id"]})
+        self.assertEqual(advanced["experience"]["revision"], 1)
+        self.assertNotIn("chat-current", json.dumps(sent))
+        self.assertIn("/linq/apps/experience/", _FakeClient.instances[-2].calls[0][2]["url"])
+        self.assertEqual(_FakeClient.instances[-1].calls[0][0:2], ("update_imessage_app_card", "message-current"))
+        self.assertEqual(updated["card"]["message_id"], "game-card-2")
+
+    async def test_experience_advance_rejects_malformed_identifiers_and_revisions(self):
+        valid = {"experience_id": "card_123", "revision": 0, "action": {"type": "care"}}
+        for changes in (
+            {"experience_id": 123},
+            {"experience_id": "../card"},
+            {"revision": None},
+            {"revision": True},
+            {"revision": -1},
+            {"command_id": 123},
+            {"command_id": "x" * 129},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    await tools._handle_advance_experience({**valid, **changes})
+
+    def test_experience_store_configuration_is_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/party.sqlite"
+            sentinel = object()
+            tools._experience_store_for.cache_clear()
+            self.addCleanup(tools._experience_store_for.cache_clear)
+            with mock.patch.dict(
+                tools.os.environ,
+                {"LINQ_EXPERIENCE_DB": path, "LINQ_CALL_HANDOFF_URL": "https://calls.example/join"},
+            ), mock.patch.object(tools, "_extra_config", return_value={}), mock.patch.object(
+                tools, "experience_secret", return_value=b"x" * 32
+            ) as secret, mock.patch.object(
+                tools, "ExperienceStore", return_value=sentinel
+            ) as constructor:
+                self.assertIs(tools._experience_store(), sentinel)
+                self.assertIs(tools._experience_store(), sentinel)
+            secret.assert_called_once_with(path)
+            constructor.assert_called_once_with(
+                path, secret=b"x" * 32, call_url="https://calls.example/join"
+            )
+
 
 class RegistrationTest(unittest.TestCase):
     def test_registers_async_tools_and_gates_app_cards(self):
@@ -209,6 +269,8 @@ class RegistrationTest(unittest.TestCase):
         self.assertIn("linq_update_app_card", names)
         self.assertIn("linq_start_tic_tac_toe", names)
         self.assertIn("linq_play_tic_tac_toe", names)
+        self.assertIn("linq_start_experience", names)
+        self.assertIn("linq_send_experience_card", names)
         self.assertTrue(all(call["is_async"] for call in calls))
         app_call = next(call for call in calls if call["name"] == "linq_send_app_card")
         self.assertIs(app_call["check_fn"], tools._app_card_available)
@@ -216,6 +278,13 @@ class RegistrationTest(unittest.TestCase):
         self.assertIs(update_call["check_fn"], tools._tool_available)
         game_call = next(call for call in calls if call["name"] == "linq_start_tic_tac_toe")
         self.assertIs(game_call["check_fn"], tools._app_card_available)
+        for name in (
+            "linq_start_experience",
+            "linq_read_experience",
+            "linq_advance_experience",
+        ):
+            experience_call = next(call for call in calls if call["name"] == name)
+            self.assertIs(experience_call["check_fn"], tools._tool_available)
 
 
 if __name__ == "__main__":
