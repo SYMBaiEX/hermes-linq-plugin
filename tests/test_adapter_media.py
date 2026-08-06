@@ -188,7 +188,9 @@ class ExperienceRouteTest(unittest.IsolatedAsyncioTestCase):
         store.read.side_effect = adapter.sqlite3.OperationalError("locked")
         store.advance.side_effect = adapter.sqlite3.OperationalError("locked")
         page, state, action = adapter._experience_routes(store)
-        with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
+        with mock.patch.object(
+            adapter, "web", types.SimpleNamespace(Response=_GameResponse)
+        ), mock.patch.object(adapter.logger, "exception"):
             rendered = await page(_ExperienceRequest("card_1"))
             loaded = await state(_ExperienceRequest("card_1"))
             advanced = await action(

@@ -222,12 +222,24 @@ def experience_secret(database_path: str) -> bytes:
     if not key_path.exists() and database.exists() and database.stat().st_size > 0:
         raise ExperienceError("experience ownership key is missing")
     try:
-        descriptor = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = os.open(
+            str(key_path),
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
     except FileExistsError:
         descriptor = None
     if descriptor is not None:
         try:
-            os.write(descriptor, secrets.token_bytes(32))
+            remaining = memoryview(secrets.token_bytes(32))
+            while remaining:
+                written = os.write(descriptor, remaining)
+                if written <= 0:
+                    raise OSError("ownership key write did not progress")
+                remaining = remaining[written:]
         finally:
             os.close(descriptor)
     try:

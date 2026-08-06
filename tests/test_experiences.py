@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,7 +42,10 @@ class ExperienceStoreTest(unittest.TestCase):
 
     def test_generated_ownership_key_is_stable_and_private(self):
         generated_path = str(Path(self.tmp.name) / "generated.sqlite3")
-        first = experiences.experience_secret(generated_path)
+        with mock.patch.object(
+            experiences.secrets, "token_bytes", return_value=b"\n" * 32
+        ):
+            first = experiences.experience_secret(generated_path)
         second = experiences.experience_secret(generated_path)
         self.assertEqual(first, second)
         self.assertEqual(len(first), 32)
