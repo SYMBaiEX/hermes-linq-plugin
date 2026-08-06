@@ -8,6 +8,7 @@ import sys
 import types
 import unittest
 from unittest import mock
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,6 +97,10 @@ class _FakeClient:
     async def send_imessage_app_card(self, chat_id, **kwargs):
         self.calls.append(("send_imessage_app_card", chat_id, kwargs))
         return {"message_id": "game-card-1"}
+
+    async def update_imessage_app_card(self, message_id, **kwargs):
+        self.calls.append(("update_imessage_app_card", message_id, kwargs))
+        return {"message_id": "game-card-2"}
 
 
 class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
@@ -196,6 +201,24 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(games.GameError):
             await tools._handle_play_tic_tac_toe({"state_url": "https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x"})
 
+    async def test_experience_tools_scope_cards_to_current_chat_and_send_safe_url(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = tools.ExperienceStore(f"{directory}/party.sqlite", secret=b"x" * 32)
+            with mock.patch.object(tools, "_experience_store", return_value=store), mock.patch.object(tools, "_configured_app", return_value={"name": "Cards", "team_id": "ABCDEFGHIJ", "bundle_id": "com.example.cards"}):
+                started = json.loads(await tools._handle_start_experience({"kind": "pet", "data": {"name": "Mochi"}}))
+                card = started["experience"]
+                advanced = json.loads(await tools._handle_advance_experience({"experience_id": card["id"], "revision": 0, "action": {"type": "care"}}))
+                sent = json.loads(await tools._handle_send_experience_card({"experience_id": card["id"]}))
+                updated = json.loads(await tools._handle_update_experience_card({"experience_id": card["id"]}))
+                with mock.patch.dict(SESSION, {"HERMES_SESSION_CHAT_ID": "other-chat"}):
+                    with self.assertRaises(tools.ExperienceError):
+                        await tools._handle_read_experience({"experience_id": card["id"]})
+        self.assertEqual(advanced["experience"]["revision"], 1)
+        self.assertNotIn("chat-current", json.dumps(sent))
+        self.assertIn("/linq/apps/experience/", _FakeClient.instances[-2].calls[0][2]["url"])
+        self.assertEqual(_FakeClient.instances[-1].calls[0][0:2], ("update_imessage_app_card", "message-current"))
+        self.assertEqual(updated["card"]["message_id"], "game-card-2")
+
 
 class RegistrationTest(unittest.TestCase):
     def test_registers_async_tools_and_gates_app_cards(self):
@@ -209,6 +232,8 @@ class RegistrationTest(unittest.TestCase):
         self.assertIn("linq_update_app_card", names)
         self.assertIn("linq_start_tic_tac_toe", names)
         self.assertIn("linq_play_tic_tac_toe", names)
+        self.assertIn("linq_start_experience", names)
+        self.assertIn("linq_send_experience_card", names)
         self.assertTrue(all(call["is_async"] for call in calls))
         app_call = next(call for call in calls if call["name"] == "linq_send_app_card")
         self.assertIs(app_call["check_fn"], tools._app_card_available)

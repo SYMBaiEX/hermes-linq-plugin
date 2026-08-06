@@ -1,7 +1,7 @@
 name: linq-platform
 label: Linq iMessage
 kind: platform
-version: 0.3.0
+version: 0.4.0
 description: >
   Linq iMessage gateway adapter for Hermes Agent. Sends and receives real
   iMessage "blue bubbles" through the hosted Linq partner API
@@ -84,4 +84,12 @@ optional_env:
   - name: LINQ_IMESSAGE_APP_STORE_ID
     description: "Optional numeric App Store id for the Messages app"
     prompt: "Messages app App Store id"
+    password: false
+  - name: LINQ_EXPERIENCE_DB
+    description: "Durable Hermes Party experience database path; back up its adjacent .key file as a pair"
+    prompt: "Hermes Party experience database path"
+    password: false
+  - name: LINQ_CALL_HANDOFF_URL
+    description: "Optional public HTTPS destination revealed only after an audited one-time call handoff"
+    prompt: "Realtime call handoff URL"
     password: false

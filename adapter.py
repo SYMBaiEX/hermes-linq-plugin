@@ -57,6 +57,7 @@ from gateway.platforms.base import (
 
 from . import auth as linq_auth
 from .games import GameError, TIC_TAC_TOE_URL, decode_tic_tac_toe_url, render_tic_tac_toe_html
+from .experiences import ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, public_headers, render_html
 from . import signing
 from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
@@ -96,6 +97,53 @@ _TIC_TAC_TOE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
 }
+
+
+def _experience_response(status: int, payload: Dict[str, Any]) -> "web.Response":
+    return web.Response(status=status, text=json.dumps(payload, separators=(",", ":")), content_type="application/json", headers=public_headers())
+
+
+def _experience_id(request: "web.Request") -> str:
+    identifier = str(request.match_info.get("experience_id") or "")
+    if not identifier or len(identifier) > 64 or not identifier.replace("-", "").replace("_", "").isalnum():
+        raise ExperienceError("invalid experience id")
+    return identifier
+
+
+def _experience_routes(store: ExperienceStore):
+    async def page(request: "web.Request") -> "web.Response":
+        try:
+            session = store.read(_experience_id(request))
+            return web.Response(text=render_html(session), content_type="text/html", charset="utf-8", headers=public_headers())
+        except (ExperienceError, NotFound):
+            return web.Response(status=404, text="experience not found", headers=public_headers())
+
+    async def state(request: "web.Request") -> "web.Response":
+        try:
+            return _experience_response(200, store.read(_experience_id(request)))
+        except (ExperienceError, NotFound):
+            return _experience_response(404, {"error": "experience not found"})
+
+    async def action(request: "web.Request") -> "web.Response":
+        if request.content_length is not None and request.content_length > 8192:
+            return _experience_response(413, {"error": "request too large"})
+        try:
+            raw = await request.read()
+            if len(raw) > 8192:
+                return _experience_response(413, {"error": "request too large"})
+            payload = json.loads(raw or b"{}")
+            if not isinstance(payload, dict): raise ExperienceError("invalid request")
+            revision, command_id, action_data = payload.get("revision"), payload.get("command_id"), payload.get("action")
+            if not isinstance(revision, int) or not isinstance(command_id, str) or not isinstance(action_data, dict):
+                raise ExperienceError("revision, command_id, and action are required")
+            return _experience_response(200, store.advance(_experience_id(request), None, action_data, revision=revision, command_id=command_id))
+        except RevisionConflict:
+            return _experience_response(409, {"error": "experience changed; refresh and try again"})
+        except NotFound:
+            return _experience_response(404, {"error": "experience not found"})
+        except (ExperienceError, ValueError, json.JSONDecodeError):
+            return _experience_response(400, {"error": "invalid experience action"})
+    return page, state, action
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +277,8 @@ class LinqAdapter(BasePlatformAdapter):
         self._seen_messages: Dict[str, float] = {}
         self._edit_counts: Dict[str, int] = {}
         self._chat_types: Dict[str, str] = {}
+        experience_path = str(extra.get("experience_db") or os.getenv("LINQ_EXPERIENCE_DB") or os.path.join(os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"))
+        self._experiences = ExperienceStore(experience_path, secret=experience_secret(experience_path), call_url=str(extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or ""))
 
     # -- Connection lifecycle ---------------------------------------------
 
@@ -292,6 +342,10 @@ class LinqAdapter(BasePlatformAdapter):
         # Public by design: this contains only an immutable, non-sensitive game
         # state encoded in the URL and is rendered by the Messages extension.
         app.router.add_get("/linq/apps/tic-tac-toe", _handle_tic_tac_toe_page)
+        page, state, action = _experience_routes(self._experiences)
+        app.router.add_get("/linq/apps/experience/{experience_id}", page)
+        app.router.add_get("/linq/apps/experience/{experience_id}/state", state)
+        app.router.add_post("/linq/apps/experience/{experience_id}/action", action)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._webhook_bind, self._webhook_port)
@@ -848,7 +902,7 @@ class LinqAdapter(BasePlatformAdapter):
         Linq's inbound payloads identify peers by phone number but address
         chats by ``chat_id``, so we can't cheaply resolve a display name here.
         """
-        chat_type = "group" if signing.is_group_chat({"chat_id": chat_id}) else "dm"
+        chat_type = self._chat_types.get(chat_id, "dm")
         return {"name": chat_id, "type": chat_type, "id": chat_id}
 
 
@@ -1050,9 +1104,18 @@ def register(ctx) -> None:
             "to participate. For an inbound URL exactly matching "
             "https://linq.symbaiex.com/linq/apps/tic-tac-toe, use "
             "linq_play_tic_tac_toe; use linq_start_tic_tac_toe to start that "
-            "first-class game when requested. App-card tools appear only when a real Messages "
-            "extension identity is configured; never invent one. Genmoji and "
-            "outbound stickers are not API capabilities. "
+            "first-class game when requested. For an inbound URL matching "
+            "https://linq.symbaiex.com/linq/apps/experience/<opaque-id>, read "
+            "that id with linq_read_experience before acting. The native card "
+            "has already applied its revisioned action, and built-in games may "
+            "already include Hermes' move, so do not send a duplicate ordinary "
+            "confirmation. Use the same experience tools for Connect Four, "
+            "trivia, dungeon GM, missions, collaboration, pet/profile progress, "
+            "location quests, dashboards, collectibles, cart approvals, and "
+            "configured call handoff. App-card tools appear only when a real "
+            "Messages extension identity is configured; never invent one. "
+            "Direct API Genmoji and sticker sends are unavailable; the installed "
+            "extension can insert an approved collectible image as a sticker. "
             "Recipient identifiers are E.164 phone numbers; never expose them "
             "in responses unless the user asked. Inbound images are downloaded "
             "locally and readable with your vision tools. Tool progress is relayed "

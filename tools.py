@@ -23,6 +23,7 @@ from .games import (
     tic_tac_toe_layout,
 )
 from .linq_api import DEFAULT_API_BASE, HTTPX_AVAILABLE, LinqClient
+from .experiences import ExperienceError, ExperienceStore, KINDS, experience_secret
 
 
 _SCREEN_EFFECTS = {
@@ -137,6 +138,25 @@ def _configured_app() -> Optional[Dict[str, Any]]:
 
 def _app_card_available() -> bool:
     return _tool_available() and _configured_app() is not None
+
+
+def _experience_store() -> ExperienceStore:
+    """Build a restart-stable local store without exposing its ownership key."""
+    extra = _extra_config()
+    path = str(extra.get("experience_db") or os.getenv("LINQ_EXPERIENCE_DB") or os.path.join(os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"))
+    call_url = str(extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or "")
+    return ExperienceStore(path, secret=experience_secret(path), call_url=call_url)
+
+
+def _experience_url(identifier: str, revision: int) -> str:
+    # This host is part of the signed Messages extension protocol. Keeping it
+    # fixed prevents a server-side configuration drift from generating cards
+    # the native client must (correctly) reject.
+    return f"https://linq.symbaiex.com/linq/apps/experience/{identifier}?v=1&r={revision}"
+
+
+def _experience_layout(session: Dict[str, Any]) -> Dict[str, str]:
+    return {"caption": str(session.get("title") or session["kind"].replace("_", " ").title()), "subcaption": str(session.get("status") or session.get("summary") or "Ready")}
 
 
 def _session(*, require_message: bool = False) -> Dict[str, str]:
@@ -446,6 +466,53 @@ async def _handle_play_tic_tac_toe(args: Dict[str, Any], **_: Any) -> str:
     return await _send_tic_tac_toe_card(state.play(optimal_o_move(state)))
 
 
+async def _handle_start_experience(args: Dict[str, Any], **_: Any) -> str:
+    session = _session()
+    kind = str(args.get("kind") or "")
+    data = args.get("data") or {}
+    if not isinstance(data, dict): raise ValueError("data must be an object")
+    card = _experience_store().create(session["chat_id"], kind, data)
+    return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
+
+
+async def _handle_read_experience(args: Dict[str, Any], **_: Any) -> str:
+    session = _session()
+    card = _experience_store().read(str(args.get("experience_id") or ""), session["chat_id"])
+    return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
+
+
+async def _handle_advance_experience(args: Dict[str, Any], **_: Any) -> str:
+    session = _session(require_message=True)
+    action = args.get("action")
+    if not isinstance(action, dict): raise ValueError("action must be an object")
+    card = _experience_store().advance(str(args.get("experience_id") or ""), session["chat_id"], action, revision=args.get("revision"), command_id=str(args.get("command_id") or session["message_id"]))
+    return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
+
+
+async def _send_experience_card(args: Dict[str, Any], *, update: bool) -> str:
+    session = _session(require_message=update)
+    app = _configured_app()
+    if app is None: raise RuntimeError("No verified Messages extension identity is configured")
+    card = _experience_store().read(str(args.get("experience_id") or ""), session["chat_id"])
+    token, api_base = _client_config()
+    card_url = _experience_url(card["id"], card["revision"])
+    kwargs = {"layout": _experience_layout(card), "url": card_url, "fallback_text": f"{card['kind'].replace('_', ' ').title()} card", "interactive": True}
+    async with LinqClient(token, api_base=api_base) as client:
+        if update:
+            result = await client.update_imessage_app_card(session["message_id"], **kwargs)
+        else:
+            result = await client.send_imessage_app_card(session["chat_id"], app=app, **kwargs)
+    return _json_result({"success": True, "experience": card, "url": card_url, "card": result})
+
+
+async def _handle_send_experience_card(args: Dict[str, Any], **_: Any) -> str:
+    return await _send_experience_card(args, update=False)
+
+
+async def _handle_update_experience_card(args: Dict[str, Any], **_: Any) -> str:
+    return await _send_experience_card(args, update=True)
+
+
 _RICH_SCHEMA = {
     "description": "Send a deliberately rich iMessage in the current conversation. Use only when an effect, animated/styled text, or native rich-link preview adds value; ordinary replies should stay ordinary.",
     "parameters": {
@@ -590,6 +657,19 @@ _PLAY_TIC_TAC_TOE_SCHEMA = {
     },
 }
 
+_EXPERIENCE_ID_SCHEMA = {"type": "object", "properties": {"experience_id": {"type": "string"}}, "required": ["experience_id"], "additionalProperties": False}
+_START_EXPERIENCE_SCHEMA = {
+    "description": "Start a durable, chat-scoped Hermes Party experience. Use for connect four, trivia, dungeon GM, mission approval, collaborative creation, pet progression, location quests without coordinates, task dashboards, collectibles, commerce approval carts, or configured call handoffs. Commerce never charges or refunds.",
+    "parameters": {"type": "object", "properties": {"kind": {"type": "string", "enum": sorted(KINDS)}, "data": {"type": "object"}}, "required": ["kind"], "additionalProperties": False},
+}
+_READ_EXPERIENCE_SCHEMA = {"description": "Read a durable experience owned by the current LINQ chat.", "parameters": _EXPERIENCE_ID_SCHEMA}
+_ADVANCE_EXPERIENCE_SCHEMA = {
+    "description": "Advance a chat-scoped experience with optimistic revision control. Reuse command_id when retrying the same action.",
+    "parameters": {"type": "object", "properties": {"experience_id": {"type": "string"}, "revision": {"type": "integer", "minimum": 0}, "command_id": {"type": "string"}, "action": {"type": "object"}}, "required": ["experience_id", "revision", "action"], "additionalProperties": False},
+}
+_SEND_EXPERIENCE_SCHEMA = {"description": "Send an identity-gated iMessage card for an existing experience in this chat.", "parameters": _EXPERIENCE_ID_SCHEMA}
+_UPDATE_EXPERIENCE_SCHEMA = {"description": "Redraw the experience card that triggered this turn. The current inbound message is always the update target.", "parameters": _EXPERIENCE_ID_SCHEMA}
+
 
 def register_tools(ctx: Any) -> None:
     """Register LINQ tools with Hermes' global tool registry."""
@@ -608,6 +688,11 @@ def register_tools(ctx: Any) -> None:
         ("linq_update_app_card", _UPDATE_APP_SCHEMA, _handle_update_app_card, _tool_available, "🔄"),
         ("linq_start_tic_tac_toe", _START_TIC_TAC_TOE_SCHEMA, _handle_start_tic_tac_toe, _app_card_available, "⭕"),
         ("linq_play_tic_tac_toe", _PLAY_TIC_TAC_TOE_SCHEMA, _handle_play_tic_tac_toe, _app_card_available, "⭕"),
+        ("linq_start_experience", _START_EXPERIENCE_SCHEMA, _handle_start_experience, _app_card_available, "🎲"),
+        ("linq_read_experience", _READ_EXPERIENCE_SCHEMA, _handle_read_experience, _app_card_available, "📖"),
+        ("linq_advance_experience", _ADVANCE_EXPERIENCE_SCHEMA, _handle_advance_experience, _app_card_available, "🎯"),
+        ("linq_send_experience_card", _SEND_EXPERIENCE_SCHEMA, _handle_send_experience_card, _app_card_available, "🃏"),
+        ("linq_update_experience_card", _UPDATE_EXPERIENCE_SCHEMA, _handle_update_experience_card, _app_card_available, "🔄"),
     )
     for name, schema, handler, check_fn, emoji in tools:
         ctx.register_tool(

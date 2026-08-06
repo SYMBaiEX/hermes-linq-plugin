@@ -14,6 +14,7 @@ import sys
 import types
 import unittest
 from unittest import mock
+import tempfile
 from urllib.parse import unquote
 
 
@@ -120,6 +121,16 @@ class _GameResponse:
         self.headers = headers or {}
 
 
+class _ExperienceRequest:
+    def __init__(self, identifier, body=b"", content_length=None):
+        self.match_info = {"experience_id": identifier}
+        self._body = body
+        self.content_length = len(body) if content_length is None else content_length
+
+    async def read(self):
+        return self._body
+
+
 class TicTacToePageTest(unittest.IsolatedAsyncioTestCase):
     async def test_page_renders_non_sensitive_state_with_security_headers(self):
         with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
@@ -141,6 +152,31 @@ class TicTacToePageTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(response.status, 400)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+
+class ExperienceRouteTest(unittest.IsolatedAsyncioTestCase):
+    async def test_public_routes_are_bounded_and_have_security_headers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = adapter.ExperienceStore(f"{directory}/state.sqlite", secret=b"x" * 32)
+            card = store.create("private-chat", "pet", {"name": "Mochi"})
+            page, state, action = adapter._experience_routes(store)
+            with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
+                got = await state(_ExperienceRequest(card["id"]))
+                posted = await action(_ExperienceRequest(card["id"], b'{"revision":0,"command_id":"a","action":{"type":"care"}}'))
+                conflict = await action(_ExperienceRequest(card["id"], b'{"revision":0,"command_id":"b","action":{"type":"care"}}'))
+                large = await action(_ExperienceRequest(card["id"], b"x" * 9000))
+        self.assertEqual(got.status, 200)
+        self.assertNotIn(b"private-chat", got.body)
+        self.assertEqual(posted.status, 200)
+        self.assertEqual(conflict.status, 409)
+        self.assertEqual(large.status, 413)
+        self.assertEqual(got.headers["Cache-Control"], "no-store")
+        self.assertIn("default-src 'none'", got.headers["Content-Security-Policy"])
+
+    async def test_get_chat_info_uses_cached_group_type(self):
+        instance = object.__new__(adapter.LinqAdapter)
+        instance._chat_types = {"group-chat": "group"}
+        self.assertEqual((await instance.get_chat_info("group-chat"))["type"], "group")
 
 
 class _FakeLinqClient:

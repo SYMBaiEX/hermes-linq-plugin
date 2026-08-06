@@ -148,6 +148,8 @@ platforms:
 | `LINQ_IMESSAGE_APP_TEAM_ID` | — | 10-character Apple team id for the extension |
 | `LINQ_IMESSAGE_APP_BUNDLE_ID` | — | Messages extension bundle id |
 | `LINQ_IMESSAGE_APP_STORE_ID` | — | Optional numeric App Store id |
+| `LINQ_EXPERIENCE_DB` | `~/.hermes/linq-experiences.sqlite3` | Durable Party experience SQLite path; back up the database and adjacent `.key` as one pair |
+| `LINQ_CALL_HANDOFF_URL` | — | Public HTTPS realtime-call handoff; call cards stay unavailable without it and reveal the URL only after one audited handoff |
 
 For compact tool-call updates in one edited bubble, enable Hermes' native
 progress renderer for LINQ:
@@ -252,6 +254,40 @@ The currently registered model tools are:
 - `linq_check_imessage`, `linq_request_location`, and `linq_get_location`
 - `linq_send_app_card` (identity-gated) and `linq_update_app_card`
 - `linq_start_tic_tac_toe` and `linq_play_tic_tac_toe` (both identity-gated)
+- `linq_start_experience`, `linq_read_experience`, and `linq_advance_experience`
+- `linq_send_experience_card` and `linq_update_experience_card` (identity-gated)
+
+## Hermes Party experiences
+
+Hermes Party cards are durable SQLite-backed, opaque-ID experiences scoped to
+the active LINQ chat. They support connect-four, trivia, dungeon/party GM,
+mission approvals, collaborative creation, pet/profile progression, location-quest
+progress, task dashboards, collectibles/stickers, commerce-cart approvals, and
+call handoff. The store retains only an HMAC ownership hash rather than a chat
+id, bounds JSON and commands, persists revisions across restart, and makes a
+repeated command idempotent. Cross-chat tool reads/updates are denied.
+The ownership HMAC key is generated once beside the database with owner-only
+permissions, so rotating a LINQ API token does not orphan existing cards. The
+store fails closed when a nonempty database exists without that key; restore
+or back up both files together instead of regenerating either one.
+
+Public fallback routes are `GET /linq/apps/experience/{opaque-id}`, `GET
+/linq/apps/experience/{opaque-id}/state`, and `POST
+/linq/apps/experience/{opaque-id}/action`. Card URLs add only `v=1` and an
+integer revision. State responses use the same versioned envelope as the
+Messages extension, and actions require the current revision plus an
+idempotent command id. The routes have `no-store` and a strict CSP; state rejects
+credentials, phone/email handles, raw location coordinates, and payment
+instrument details. Public actions use the opaque card capability plus revision
+and command-id concurrency safeguards.
+
+Commerce cards record approval only: this plugin has no charge or refund tool.
+Location quests store phase/progress only, never coordinates. Call handoff is
+unavailable unless `LINQ_CALL_HANDOFF_URL` (or `call_handoff_url`) is a public
+HTTPS URL. Collectible images must be served from the exact trusted Hermes
+Party host, `linq.symbaiex.com`; arbitrary third-party image hosts are rejected.
+Sending experience cards still requires a verified Messages app
+identity, exactly like other interactive cards.
 
 Tic-tac-toe uses the public, versioned state URL
 `https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x`.
