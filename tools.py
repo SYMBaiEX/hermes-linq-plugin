@@ -30,6 +30,7 @@ from .experiences import (
     KINDS,
     experience_secret,
     experience_settings,
+    initial_state,
 )
 
 
@@ -265,6 +266,9 @@ async def _handle_list_capabilities(args: Dict[str, Any], **_: Any) -> str:
     _session()
     app_configured = _configured_app() is not None
     _, call_url = experience_settings(_extra_config())
+    call_configured = (
+        initial_state("call", call_url=call_url).get("availability") == "ready"
+    )
     return _json_result(
         {
             "success": True,
@@ -293,7 +297,7 @@ async def _handle_list_capabilities(args: Dict[str, Any], **_: Any) -> str:
                 ],
             },
             "callHandoff": {
-                "configured": bool(call_url),
+                "configured": call_configured,
                 "requiresOneTimeApproval": True,
             },
             "unsupportedDirectApiFeatures": [

@@ -156,6 +156,19 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(result["callHandoff"]["configured"])
 
+    async def test_capability_inventory_rejects_an_invalid_call_handoff(self):
+        with mock.patch.object(
+            tools, "_configured_app", return_value=None
+        ), mock.patch.object(
+            tools,
+            "experience_settings",
+            return_value=("ignored.sqlite", "http://127.0.0.1/private"),
+        ):
+            result = json.loads(await tools._handle_list_capabilities({}))
+
+        self.assertFalse(result["messagesExtension"]["configured"])
+        self.assertFalse(result["callHandoff"]["configured"])
+
     async def test_create_poll_sends_question_then_native_poll(self):
         result = json.loads(
             await tools._handle_create_poll(
