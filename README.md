@@ -148,7 +148,7 @@ platforms:
 | `LINQ_IMESSAGE_APP_TEAM_ID` | — | 10-character Apple team id for the extension |
 | `LINQ_IMESSAGE_APP_BUNDLE_ID` | — | Messages extension bundle id |
 | `LINQ_IMESSAGE_APP_STORE_ID` | — | Optional numeric App Store id |
-| `LINQ_EXPERIENCE_DB` | `~/.hermes/linq-experiences.sqlite3` | Durable Party experience SQLite path; back up the database and adjacent `.key` as one pair |
+| `LINQ_EXPERIENCE_DB` | `~/.hermes/linq-experiences.sqlite3` | Durable Party experience SQLite path; back up the database, adjacent `.key`, and any active `-wal`/`-shm` sidecars as one set |
 | `LINQ_CALL_HANDOFF_URL` | — | Public HTTPS realtime-call handoff; call cards stay unavailable without it and reveal the URL only after one audited handoff |
 
 For compact tool-call updates in one edited bubble, enable Hermes' native
@@ -269,7 +269,9 @@ repeated command idempotent. Cross-chat tool reads/updates are denied.
 The ownership HMAC key is generated once beside the database with owner-only
 permissions, so rotating a LINQ API token does not orphan existing cards. The
 store fails closed when a nonempty database exists without that key; restore
-or back up both files together instead of regenerating either one.
+or back up the files together instead of regenerating any one of them. SQLite
+uses WAL mode with a bounded busy timeout; stop the gateway before backup and
+include any `-wal` or `-shm` sidecars that are still present.
 
 Public fallback routes are `GET /linq/apps/experience/{opaque-id}`, `GET
 /linq/apps/experience/{opaque-id}/state`, and `POST

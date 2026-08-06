@@ -162,16 +162,44 @@ class ExperienceRouteTest(unittest.IsolatedAsyncioTestCase):
             page, state, action = adapter._experience_routes(store)
             with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
                 got = await state(_ExperienceRequest(card["id"]))
+                rendered = await page(_ExperienceRequest(card["id"]))
+                missing = await page(_ExperienceRequest("does-not-exist"))
                 posted = await action(_ExperienceRequest(card["id"], b'{"revision":0,"command_id":"a","action":{"type":"care"}}'))
                 conflict = await action(_ExperienceRequest(card["id"], b'{"revision":0,"command_id":"b","action":{"type":"care"}}'))
                 large = await action(_ExperienceRequest(card["id"], b"x" * 9000))
+                spoofed = await action(
+                    _ExperienceRequest(card["id"], b"x" * 9000, content_length=10)
+                )
         self.assertEqual(got.status, 200)
         self.assertNotIn(b"private-chat", got.body)
+        self.assertEqual(rendered.status, 200)
+        self.assertNotIn(b"private-chat", rendered.body)
+        self.assertEqual(rendered.headers["X-Frame-Options"], "DENY")
+        self.assertEqual(missing.status, 404)
         self.assertEqual(posted.status, 200)
         self.assertEqual(conflict.status, 409)
         self.assertEqual(large.status, 413)
+        self.assertEqual(spoofed.status, 413)
         self.assertEqual(got.headers["Cache-Control"], "no-store")
         self.assertIn("default-src 'none'", got.headers["Content-Security-Policy"])
+
+    async def test_public_routes_map_database_failures_to_retryable_status(self):
+        store = mock.Mock()
+        store.read.side_effect = adapter.sqlite3.OperationalError("locked")
+        store.advance.side_effect = adapter.sqlite3.OperationalError("locked")
+        page, state, action = adapter._experience_routes(store)
+        with mock.patch.object(adapter, "web", types.SimpleNamespace(Response=_GameResponse)):
+            rendered = await page(_ExperienceRequest("card_1"))
+            loaded = await state(_ExperienceRequest("card_1"))
+            advanced = await action(
+                _ExperienceRequest(
+                    "card_1",
+                    b'{"revision":0,"command_id":"a","action":{"type":"care"}}',
+                )
+            )
+        self.assertEqual(rendered.status, 503)
+        self.assertEqual(loaded.status, 503)
+        self.assertEqual(advanced.status, 503)
 
     async def test_get_chat_info_uses_cached_group_type(self):
         instance = object.__new__(adapter.LinqAdapter)

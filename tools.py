@@ -24,7 +24,13 @@ from .games import (
     tic_tac_toe_layout,
 )
 from .linq_api import DEFAULT_API_BASE, HTTPX_AVAILABLE, LinqClient
-from .experiences import ExperienceError, ExperienceStore, KINDS, experience_secret
+from .experiences import (
+    ExperienceError,
+    ExperienceStore,
+    KINDS,
+    experience_secret,
+    experience_settings,
+)
 
 
 _SCREEN_EFFECTS = {
@@ -149,9 +155,7 @@ def _experience_store_for(path: str, call_url: str) -> ExperienceStore:
 
 def _experience_store() -> ExperienceStore:
     """Resolve the restart-stable local store without exposing its ownership key."""
-    extra = _extra_config()
-    path = str(extra.get("experience_db") or os.getenv("LINQ_EXPERIENCE_DB") or os.path.join(os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"))
-    call_url = str(extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or "")
+    path, call_url = experience_settings(_extra_config())
     return _experience_store_for(path, call_url)
 
 
@@ -484,7 +488,8 @@ async def _handle_start_experience(args: Dict[str, Any], **_: Any) -> str:
     session = _session()
     kind = str(args.get("kind") or "")
     data = args.get("data") or {}
-    if not isinstance(data, dict): raise ValueError("data must be an object")
+    if not isinstance(data, dict):
+        raise ValueError("data must be an object")
     card = _experience_store().create(session["chat_id"], kind, data)
     return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
 
@@ -502,7 +507,8 @@ async def _handle_advance_experience(args: Dict[str, Any], **_: Any) -> str:
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
         raise ValueError("revision must be a nonnegative integer")
     action = args.get("action")
-    if not isinstance(action, dict): raise ValueError("action must be an object")
+    if not isinstance(action, dict):
+        raise ValueError("action must be an object")
     command_id = args.get("command_id")
     if command_id in (None, ""):
         command_id = session["message_id"]
@@ -515,7 +521,8 @@ async def _handle_advance_experience(args: Dict[str, Any], **_: Any) -> str:
 async def _send_experience_card(args: Dict[str, Any], *, update: bool) -> str:
     session = _session(require_message=update)
     app = _configured_app()
-    if app is None: raise RuntimeError("No verified Messages extension identity is configured")
+    if app is None:
+        raise RuntimeError("No verified Messages extension identity is configured")
     card = _experience_store().read(_experience_identifier(args), session["chat_id"])
     token, api_base = _client_config()
     card_url = _experience_url(card["id"], card["revision"])
@@ -711,9 +718,9 @@ def register_tools(ctx: Any) -> None:
         ("linq_update_app_card", _UPDATE_APP_SCHEMA, _handle_update_app_card, _tool_available, "🔄"),
         ("linq_start_tic_tac_toe", _START_TIC_TAC_TOE_SCHEMA, _handle_start_tic_tac_toe, _app_card_available, "⭕"),
         ("linq_play_tic_tac_toe", _PLAY_TIC_TAC_TOE_SCHEMA, _handle_play_tic_tac_toe, _app_card_available, "⭕"),
-        ("linq_start_experience", _START_EXPERIENCE_SCHEMA, _handle_start_experience, _app_card_available, "🎲"),
-        ("linq_read_experience", _READ_EXPERIENCE_SCHEMA, _handle_read_experience, _app_card_available, "📖"),
-        ("linq_advance_experience", _ADVANCE_EXPERIENCE_SCHEMA, _handle_advance_experience, _app_card_available, "🎯"),
+        ("linq_start_experience", _START_EXPERIENCE_SCHEMA, _handle_start_experience, _tool_available, "🎲"),
+        ("linq_read_experience", _READ_EXPERIENCE_SCHEMA, _handle_read_experience, _tool_available, "📖"),
+        ("linq_advance_experience", _ADVANCE_EXPERIENCE_SCHEMA, _handle_advance_experience, _tool_available, "🎯"),
         ("linq_send_experience_card", _SEND_EXPERIENCE_SCHEMA, _handle_send_experience_card, _app_card_available, "🃏"),
         ("linq_update_experience_card", _UPDATE_EXPERIENCE_SCHEMA, _handle_update_experience_card, _app_card_available, "🔄"),
     )

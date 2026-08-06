@@ -30,6 +30,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -57,7 +58,7 @@ from gateway.platforms.base import (
 
 from . import auth as linq_auth
 from .games import GameError, TIC_TAC_TOE_URL, decode_tic_tac_toe_url, render_tic_tac_toe_html
-from .experiences import MAX_BODY_BYTES, ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, public_headers, render_html
+from .experiences import MAX_BODY_BYTES, ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, experience_settings, public_headers, render_html
 from . import signing
 from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
@@ -113,16 +114,23 @@ def _experience_id(request: "web.Request") -> str:
 def _experience_routes(store: ExperienceStore):
     async def page(request: "web.Request") -> "web.Response":
         try:
-            session = store.read(_experience_id(request))
+            session = await asyncio.to_thread(store.read, _experience_id(request))
             return web.Response(text=render_html(session), content_type="text/html", charset="utf-8", headers=public_headers())
         except (ExperienceError, NotFound):
             return web.Response(status=404, text="experience not found", headers=public_headers())
+        except sqlite3.Error:
+            logger.exception("[linq] experience page store unavailable")
+            return web.Response(status=503, text="experience store unavailable; try again", headers=public_headers())
 
     async def state(request: "web.Request") -> "web.Response":
         try:
-            return _experience_response(200, store.read(_experience_id(request)))
+            session = await asyncio.to_thread(store.read, _experience_id(request))
+            return _experience_response(200, session)
         except (ExperienceError, NotFound):
             return _experience_response(404, {"error": "experience not found"})
+        except sqlite3.Error:
+            logger.exception("[linq] experience state store unavailable")
+            return _experience_response(503, {"error": "experience store unavailable; try again"})
 
     async def action(request: "web.Request") -> "web.Response":
         if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
@@ -132,17 +140,29 @@ def _experience_routes(store: ExperienceStore):
             if len(raw) > MAX_BODY_BYTES:
                 return _experience_response(413, {"error": "request too large"})
             payload = json.loads(raw or b"{}")
-            if not isinstance(payload, dict): raise ExperienceError("invalid request")
+            if not isinstance(payload, dict):
+                raise ExperienceError("invalid request")
             revision, command_id, action_data = payload.get("revision"), payload.get("command_id"), payload.get("action")
             if not isinstance(revision, int) or not isinstance(command_id, str) or not isinstance(action_data, dict):
                 raise ExperienceError("revision, command_id, and action are required")
-            return _experience_response(200, store.advance(_experience_id(request), None, action_data, revision=revision, command_id=command_id))
+            session = await asyncio.to_thread(
+                store.advance,
+                _experience_id(request),
+                None,
+                action_data,
+                revision=revision,
+                command_id=command_id,
+            )
+            return _experience_response(200, session)
         except RevisionConflict:
             return _experience_response(409, {"error": "experience changed; refresh and try again"})
         except NotFound:
             return _experience_response(404, {"error": "experience not found"})
         except (ExperienceError, ValueError, json.JSONDecodeError):
             return _experience_response(400, {"error": "invalid experience action"})
+        except sqlite3.Error:
+            logger.exception("[linq] experience action store unavailable")
+            return _experience_response(503, {"error": "experience store unavailable; try again"})
     return page, state, action
 
 
@@ -277,8 +297,8 @@ class LinqAdapter(BasePlatformAdapter):
         self._seen_messages: Dict[str, float] = {}
         self._edit_counts: Dict[str, int] = {}
         self._chat_types: Dict[str, str] = {}
-        experience_path = str(extra.get("experience_db") or os.getenv("LINQ_EXPERIENCE_DB") or os.path.join(os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"))
-        self._experiences = ExperienceStore(experience_path, secret=experience_secret(experience_path), call_url=str(extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or ""))
+        self._experience_path, self._experience_call_url = experience_settings(extra)
+        self._experiences: Optional[ExperienceStore] = None
 
     # -- Connection lifecycle ---------------------------------------------
 
@@ -298,6 +318,21 @@ class LinqAdapter(BasePlatformAdapter):
                 "MISSING_CREDENTIALS",
                 "LINQ_API_TOKEN is required. Run: hermes linq setup",
                 retryable=False,
+            )
+            return False
+
+        try:
+            self._experiences = ExperienceStore(
+                self._experience_path,
+                secret=experience_secret(self._experience_path),
+                call_url=self._experience_call_url,
+            )
+        except ExperienceError as exc:
+            self._set_fatal_error("EXPERIENCE_STORE", str(exc), retryable=False)
+            return False
+        except (OSError, sqlite3.Error) as exc:
+            self._set_fatal_error(
+                "EXPERIENCE_STORE", f"experience store unavailable: {exc}", retryable=True
             )
             return False
 
@@ -336,6 +371,8 @@ class LinqAdapter(BasePlatformAdapter):
     # -- Webhook server ----------------------------------------------------
 
     async def _start_webhook_server(self) -> None:
+        if self._experiences is None:
+            raise RuntimeError("experience store is not initialized")
         app = web.Application()
         app.router.add_post(self._webhook_path, self._handle_webhook)
         app.router.add_get("/healthz", lambda _req: web.Response(text="ok"))

@@ -56,22 +56,31 @@ class ExperienceStoreTest(unittest.TestCase):
 
     def test_cross_chat_denied_and_commands_are_idempotent(self):
         card = self.store.create("chat-alpha", "pet")
-        with self.assertRaises(experiences.OwnershipDenied): self.store.read(card["id"], "chat-beta")
+        with self.assertRaises(experiences.OwnershipDenied):
+            self.store.read(card["id"], "chat-beta")
         first = self.store.advance(card["id"], "chat-alpha", {"type": "care"}, revision=0, command_id="same")
         second = self.store.advance(card["id"], "chat-alpha", {"type": "care"}, revision=0, command_id="same")
         self.assertEqual(first, second)
-        with self.assertRaises(experiences.ExperienceError): self.store.advance(card["id"], "chat-alpha", {"type": "care", "mood": "different"}, revision=0, command_id="same")
-        with self.assertRaises(experiences.RevisionConflict): self.store.advance(card["id"], "chat-alpha", {"type": "care"}, revision=0, command_id="new")
+        with self.assertRaises(experiences.ExperienceError):
+            self.store.advance(card["id"], "chat-alpha", {"type": "care", "mood": "different"}, revision=0, command_id="same")
+        with self.assertRaises(experiences.RevisionConflict):
+            self.store.advance(card["id"], "chat-alpha", {"type": "care"}, revision=0, command_id="new")
 
     def test_rejects_sensitive_and_oversized_public_data(self):
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "location_quest", {"coordinates": [1, 2]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "mission", {"items": [{"owner": "person@example.com"}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "mission", {"items": [{"owner_name": "Person", "gps": {"x": 1, "y": 2}}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "commerce", {"cart": [{"title": "Item", "cvv": "123"}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "commerce", {"cart": [{"title": "Item", "description": {"cvv": "123"}}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "commerce", {"cart": [{"title": "Item", "unit_price": math.nan}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "trivia", {"options": [{"email": "person@example.com"}]})
-        with self.assertRaises(experiences.ExperienceError): self.store.create("chat", "pet", {"name": "x" * 513})
+        invalid = (
+            ("location_quest", {"coordinates": [1, 2]}),
+            ("mission", {"items": [{"owner": "person@example.com"}]}),
+            ("mission", {"items": [{"owner_name": "Person", "gps": {"x": 1, "y": 2}}]}),
+            ("commerce", {"cart": [{"title": "Item", "cvv": "123"}]}),
+            ("commerce", {"cart": [{"title": "Item", "description": {"cvv": "123"}}]}),
+            ("commerce", {"cart": [{"title": "Item", "unit_price": math.nan}]}),
+            ("trivia", {"options": [{"email": "person@example.com"}]}),
+            ("pet", {"name": "x" * 513}),
+        )
+        for kind, data in invalid:
+            with self.subTest(kind=kind, data=data):
+                with self.assertRaises(experiences.ExperienceError):
+                    self.store.create("chat", kind, data)
 
     def test_public_contract_matches_the_messages_extension(self):
         card = self.store.create("chat", "trivia", {"question": "Ready?", "options": ["Yes", "No"], "answer": 0})
@@ -104,6 +113,20 @@ class ReducerTest(unittest.TestCase):
             "collectible": {"type": "select", "id": "s1"}, "commerce": {"type": "approve", "approved": True},
             "call": {"type": "handoff"},
         }
+        expectations = {
+            "connect_four": lambda result: result["board"].count("H") == 1,
+            "trivia": lambda result: result["answered"] is True,
+            "dungeon": lambda result: result["log"] == ["open the door"],
+            "mission": lambda result: result["status"] == "approved",
+            "creation": lambda result: result["items"] == ["a star"],
+            "pet": lambda result: result["xp"] == 1 and result["mood"] == "excited",
+            "profile": lambda result: result["xp"] == 1,
+            "location_quest": lambda result: result["phase"] == "in_progress" and result["progress"] == 2,
+            "dashboard": lambda result: result["tasks"][0]["done"] is True,
+            "collectible": lambda result: result["selected"] == "s1",
+            "commerce": lambda result: result["approval"] == "approved",
+            "call": lambda result: result["handoff"] == "requested",
+        }
         for kind, action in actions.items():
             with self.subTest(kind=kind):
                 if kind == "dashboard":
@@ -115,7 +138,7 @@ class ReducerTest(unittest.TestCase):
                 call_url = "https://calls.example/handoff" if kind == "call" else ""
                 state = experiences.initial_state(kind, data, call_url=call_url)
                 result = experiences.reduce(kind, state, action)
-                self.assertIsInstance(result, dict)
+                self.assertTrue(expectations[kind](result), result)
 
     def test_call_and_commerce_are_safely_gated(self):
         call = experiences.initial_state("call")
@@ -133,7 +156,8 @@ class ReducerTest(unittest.TestCase):
         self.assertNotIn("call_url", card["payload"])
         opened = store.advance(card["id"], "chat", {"type": "handoff"}, revision=0, command_id="handoff")
         self.assertEqual(opened["payload"]["call_url"], "https://calls.example/join")
-        with self.assertRaises(experiences.ExperienceError): store.advance(card["id"], "chat", {"type": "handoff"}, revision=1, command_id="again")
+        with self.assertRaises(experiences.ExperienceError):
+            store.advance(card["id"], "chat", {"type": "handoff"}, revision=1, command_id="again")
 
     def test_collectible_requires_the_trusted_party_host(self):
         for url in (

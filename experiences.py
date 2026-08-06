@@ -18,7 +18,7 @@ import time
 from contextlib import contextmanager
 from html import escape
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, Mapping, Optional
 from urllib.parse import urlsplit
 import re
 
@@ -62,6 +62,22 @@ class OwnershipDenied(ExperienceError):
 
 class RevisionConflict(ExperienceError):
     pass
+
+
+def experience_settings(extra: Optional[Mapping[str, Any]] = None) -> tuple[str, str]:
+    """Resolve the shared database and call-handoff configuration."""
+    extra = extra or {}
+    path = str(
+        extra.get("experience_db")
+        or os.getenv("LINQ_EXPERIENCE_DB")
+        or os.path.join(
+            os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"
+        )
+    )
+    call_url = str(
+        extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or ""
+    )
+    return path, call_url
 
 
 def _now() -> int:
@@ -142,16 +158,26 @@ def _records(value: Any, *, allowed: set[str], maximum: int = 24) -> list[Dict[s
         record: Dict[str, Any] = {}
         for key, raw in item.items():
             if key in {"done"}:
-                if not isinstance(raw, bool): raise ExperienceError("experience record flag is invalid")
+                if not isinstance(raw, bool):
+                    raise ExperienceError("experience record flag is invalid")
                 record[key] = raw
             elif key in {"quantity"}:
-                if not isinstance(raw, int) or raw < 1 or raw > 99: raise ExperienceError("experience quantity is invalid")
+                if not isinstance(raw, int) or raw < 1 or raw > 99:
+                    raise ExperienceError("experience quantity is invalid")
                 record[key] = raw
             elif key in {"unit_price"}:
-                if not isinstance(raw, (int, float)) or isinstance(raw, bool) or not math.isfinite(raw) or raw < 0 or raw > 1_000_000: raise ExperienceError("experience price is invalid")
+                if (
+                    not isinstance(raw, (int, float))
+                    or isinstance(raw, bool)
+                    or not math.isfinite(raw)
+                    or raw < 0
+                    or raw > 1_000_000
+                ):
+                    raise ExperienceError("experience price is invalid")
                 record[key] = raw
             elif key == "currency":
-                if not isinstance(raw, str) or not re.fullmatch(r"[A-Z]{3}", raw): raise ExperienceError("experience currency is invalid")
+                if not isinstance(raw, str) or not re.fullmatch(r"[A-Z]{3}", raw):
+                    raise ExperienceError("experience currency is invalid")
                 record[key] = raw
             else:
                 record[key] = _text(raw, maximum=512 if key == "description" else 128)
@@ -336,7 +362,12 @@ def initial_state(kind: str, data: Optional[Dict[str, Any]] = None, *, call_url:
     if kind == "trivia":
         options = _string_list(data.get("options")) or ["Blue", "Green", "Gold"]
         answer = data.get("answer", 0)
-        if not isinstance(answer, int) or isinstance(answer, bool) or answer not in range(len(options)): raise ExperienceError("trivia answer is invalid")
+        if (
+            not isinstance(answer, int)
+            or isinstance(answer, bool)
+            or answer not in range(len(options))
+        ):
+            raise ExperienceError("trivia answer is invalid")
         return {"title": title, "question": _text(data.get("question"), "What is Hermes' favorite color?", maximum=512), "options": options, "answer": answer, "answered": False, "score": 0}
     if kind == "dungeon":
         return {"title": title, "scene": _text(data.get("scene"), "The party gathers at the gate.", maximum=512), "log": [], "phase": "explore"}
@@ -348,7 +379,14 @@ def initial_state(kind: str, data: Optional[Dict[str, Any]] = None, *, call_url:
         return {"title": title, "name": _text(data.get("name"), "Party Pal"), "xp": 0, "level": 1, "mood": "happy"}
     if kind == "profile":
         xp, level, streak = data.get("xp", 0), data.get("level", 1), data.get("streak", 0)
-        if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 or value > 1_000_000 for value in (xp, level, streak)): raise ExperienceError("profile values are invalid")
+        if any(
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+            or value > 1_000_000
+            for value in (xp, level, streak)
+        ):
+            raise ExperienceError("profile values are invalid")
         return {"title": title, "xp": xp, "level": level, "streak": streak}
     if kind == "location_quest":
         return {"title": title, "quest": _text(data.get("quest"), "Explore nearby", maximum=512), "phase": "not_started", "progress": 0}
@@ -422,7 +460,8 @@ def reduce(kind: str, state: Dict[str, Any], action: Dict[str, Any]) -> Dict[str
         next_state.pop("answer", None)
     elif kind == "dungeon" and name == "choose":
         choice = _text(action.get("choice"), "", maximum=512)
-        if not choice: raise ExperienceError("a dungeon choice is required")
+        if not choice:
+            raise ExperienceError("a dungeon choice is required")
         next_state["log"] = (next_state["log"] + [choice])[-12:]
         next_state["scene"] = choice
     elif kind == "mission" and name == "approve":
@@ -432,7 +471,8 @@ def reduce(kind: str, state: Dict[str, Any], action: Dict[str, Any]) -> Dict[str
         next_state["status"] = "approved" if approved else "declined"
     elif kind == "creation" and name == "add":
         item = _text(action.get("item"), "", maximum=512)
-        if not item: raise ExperienceError("an item is required")
+        if not item:
+            raise ExperienceError("an item is required")
         next_state["items"] = (next_state["items"] + [item])[-24:]
     elif kind == "pet" and name == "care":
         next_state["xp"] += 1
@@ -440,20 +480,24 @@ def reduce(kind: str, state: Dict[str, Any], action: Dict[str, Any]) -> Dict[str
         next_state["mood"] = _text(action.get("mood"), "happy", maximum=32)
     elif kind == "profile" and name == "progress":
         amount = action.get("amount", 1)
-        if not isinstance(amount, int) or amount < 1 or amount > 10: raise ExperienceError("invalid profile progress")
+        if not isinstance(amount, int) or amount < 1 or amount > 10:
+            raise ExperienceError("invalid profile progress")
         next_state["xp"] += amount
         next_state["level"] = 1 + next_state["xp"] // 10
     elif kind == "location_quest" and name == "progress":
         amount = action.get("amount", 1)
-        if not isinstance(amount, int) or amount < 0 or amount > 10: raise ExperienceError("invalid quest progress")
+        if not isinstance(amount, int) or amount < 0 or amount > 10:
+            raise ExperienceError("invalid quest progress")
         next_state["phase"] = "in_progress"
         next_state["progress"] = min(100, next_state["progress"] + amount)
     elif kind == "dashboard" and name == "toggle":
         task_id = _text(action.get("id"), "", maximum=128)
         for task in next_state["tasks"]:
             if isinstance(task, dict) and str(task.get("id")) == task_id:
-                task["done"] = not bool(task.get("done")); break
-        else: raise ExperienceError("unknown task")
+                task["done"] = not bool(task.get("done"))
+                break
+        else:
+            raise ExperienceError("unknown task")
     elif kind == "collectible" and name == "select":
         sticker = _text(action.get("id"), "", maximum=128)
         if not any(str(item.get("id")) == sticker for item in next_state["stickers"] if isinstance(item, dict)):
@@ -465,7 +509,11 @@ def reduce(kind: str, state: Dict[str, Any], action: Dict[str, Any]) -> Dict[str
             raise ExperienceError("cart approval requires a pending cart and a boolean decision")
         next_state["approval"] = "approved" if approved else "declined"
     elif kind == "call" and name == "handoff":
-        if next_state.get("availability") != "ready" or next_state.get("handoff") == "requested": raise ExperienceError("call handoff is unavailable")
+        if (
+            next_state.get("availability") != "ready"
+            or next_state.get("handoff") == "requested"
+        ):
+            raise ExperienceError("call handoff is unavailable")
         next_state["handoff"] = "requested"
     else:
         raise ExperienceError("unsupported action for this experience")
@@ -482,15 +530,22 @@ class ExperienceStore:
             columns = {row[1] for row in db.execute("PRAGMA table_info(experience_commands)")}
             if "request_hash" not in columns:
                 db.execute("ALTER TABLE experience_commands ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''")
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        self._protect_database_files()
+
+    def _protect_database_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(f"{self.path}{suffix}", 0o600)
+            except OSError:
+                pass
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path, timeout=2.0)
         try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=2000")
+            self._protect_database_files()
             yield db
             db.commit()
         except BaseException:
@@ -498,6 +553,7 @@ class ExperienceStore:
             raise
         finally:
             db.close()
+            self._protect_database_files()
 
     def owner_hash(self, chat_id: str) -> str:
         return hmac.new(self.secret, chat_id.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -512,7 +568,8 @@ class ExperienceStore:
     def _load(self, identifier: str) -> Dict[str, Any]:
         with self._connect() as db:
             row = db.execute("SELECT id, owner_hash, kind, state, revision FROM experiences WHERE id = ?", (identifier,)).fetchone()
-        if not row: raise NotFound("experience not found")
+        if not row:
+            raise NotFound("experience not found")
         return {"id": row[0], "owner_hash": row[1], "kind": row[2], "state": json.loads(row[3]), "revision": row[4]}
 
     def read(self, identifier: str, chat_id: Optional[str] = None) -> Dict[str, Any]:
@@ -522,12 +579,14 @@ class ExperienceStore:
         return _public(session)
 
     def advance(self, identifier: str, chat_id: Optional[str], action: Dict[str, Any], *, revision: int, command_id: str) -> Dict[str, Any]:
-        if not command_id or len(command_id) > 128: raise ExperienceError("a bounded command id is required")
+        if not command_id or len(command_id) > 128:
+            raise ExperienceError("a bounded command id is required")
         request_hash = hashlib.sha256(_json({"revision": revision, "action": action}).encode("utf-8")).hexdigest()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT owner_hash, kind, state, revision FROM experiences WHERE id = ?", (identifier,)).fetchone()
-            if not row: raise NotFound("experience not found")
+            if not row:
+                raise NotFound("experience not found")
             if chat_id is not None and not hmac.compare_digest(row[0], self.owner_hash(chat_id)):
                 raise OwnershipDenied("experience belongs to a different chat")
             cached = db.execute("SELECT request_hash, receipt FROM experience_commands WHERE experience_id = ? AND command_id = ?", (identifier, command_id)).fetchone()
@@ -535,7 +594,8 @@ class ExperienceStore:
                 if not hmac.compare_digest(cached[0], request_hash):
                     raise ExperienceError("command id was reused for a different action")
                 return json.loads(cached[1])
-            if row[3] != revision: raise RevisionConflict("experience changed; refresh and try again")
+            if row[3] != revision:
+                raise RevisionConflict("experience changed; refresh and try again")
             session = {"id": identifier, "kind": row[1], "state": json.loads(row[2]), "revision": row[3] + 1}
             session["state"] = reduce(session["kind"], session["state"], action)
             receipt = _public(session)

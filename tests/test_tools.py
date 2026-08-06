@@ -37,6 +37,7 @@ sys.modules[PACKAGE] = package
 auth = _load_module("auth")
 linq_api = _load_module("linq_api")
 games = _load_module("games")
+experiences = _load_module("experiences")
 
 gateway = types.ModuleType("gateway")
 session_context = types.ModuleType("gateway.session_context")
@@ -211,7 +212,7 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
                 sent = json.loads(await tools._handle_send_experience_card({"experience_id": card["id"]}))
                 updated = json.loads(await tools._handle_update_experience_card({"experience_id": card["id"]}))
                 with mock.patch.dict(SESSION, {"HERMES_SESSION_CHAT_ID": "other-chat"}):
-                    with self.assertRaises(tools.ExperienceError):
+                    with self.assertRaises(experiences.OwnershipDenied):
                         await tools._handle_read_experience({"experience_id": card["id"]})
         self.assertEqual(advanced["experience"]["revision"], 1)
         self.assertNotIn("chat-current", json.dumps(sent))
@@ -277,6 +278,13 @@ class RegistrationTest(unittest.TestCase):
         self.assertIs(update_call["check_fn"], tools._tool_available)
         game_call = next(call for call in calls if call["name"] == "linq_start_tic_tac_toe")
         self.assertIs(game_call["check_fn"], tools._app_card_available)
+        for name in (
+            "linq_start_experience",
+            "linq_read_experience",
+            "linq_advance_experience",
+        ):
+            experience_call = next(call for call in calls if call["name"] == name)
+            self.assertIs(experience_call["check_fn"], tools._tool_available)
 
 
 if __name__ == "__main__":
