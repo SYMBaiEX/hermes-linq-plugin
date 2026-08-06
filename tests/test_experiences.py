@@ -36,7 +36,8 @@ class ExperienceStoreTest(unittest.TestCase):
         read = restarted.read(card["id"], "chat-alpha")
         self.assertEqual(read, moved)
         self.assertNotIn("chat-alpha", Path(self.path).read_bytes().decode("latin1"))
-        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
 
     def test_generated_ownership_key_is_stable_and_private(self):
         generated_path = str(Path(self.tmp.name) / "generated.sqlite3")
@@ -44,7 +45,8 @@ class ExperienceStoreTest(unittest.TestCase):
         second = experiences.experience_secret(generated_path)
         self.assertEqual(first, second)
         self.assertEqual(len(first), 32)
-        self.assertEqual(os.stat(f"{generated_path}.key").st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(os.stat(f"{generated_path}.key").st_mode & 0o777, 0o600)
 
     def test_missing_ownership_key_fails_closed_for_existing_database(self):
         orphaned_path = Path(self.tmp.name) / "orphaned.sqlite3"
