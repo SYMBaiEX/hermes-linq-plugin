@@ -59,6 +59,7 @@ from gateway.platforms.base import (
 from . import auth as linq_auth
 from .games import GameError, TIC_TAC_TOE_URL, decode_tic_tac_toe_url, render_tic_tac_toe_html
 from .experiences import MAX_BODY_BYTES, ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, experience_settings, public_headers, render_html
+from .guidance import LINQ_PLATFORM_HINT
 from . import signing
 from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
@@ -1131,33 +1132,7 @@ def register(ctx) -> None:
         # the BlueBubbles and Photon iMessage channels).
         pii_safe=True,
         allow_update_command=True,
-        platform_hint=(
-            "You are communicating via LINQ iMessage. Keep ordinary replies "
-            "short and friendly with no markdown rendering. Use the linq_imessage "
-            "tools when the user asks for a native poll/game, tapback or custom "
-            "emoji reaction, screen/bubble effect, animated text, rich link, voice "
-            "memo, capability check, or consented location. Native polls are the "
-            "default no-install game surface; use linq_get_poll and linq_vote_poll "
-            "to participate. For an inbound URL exactly matching "
-            "https://linq.symbaiex.com/linq/apps/tic-tac-toe, use "
-            "linq_play_tic_tac_toe; use linq_start_tic_tac_toe to start that "
-            "first-class game when requested. For an inbound URL matching "
-            "https://linq.symbaiex.com/linq/apps/experience/<opaque-id>, read "
-            "that id with linq_read_experience before acting. The native card "
-            "has already applied its revisioned action, and built-in games may "
-            "already include Hermes' move, so do not send a duplicate ordinary "
-            "confirmation. Use the same experience tools for Connect Four, "
-            "trivia, dungeon GM, missions, collaboration, pet/profile progress, "
-            "location quests, dashboards, collectibles, cart approvals, and "
-            "configured call handoff. App-card tools appear only when a real "
-            "Messages extension identity is configured; never invent one. "
-            "Direct API Genmoji and sticker sends are unavailable; the installed "
-            "extension can insert an approved collectible image as a sticker. "
-            "Recipient identifiers are E.164 phone numbers; never expose them "
-            "in responses unless the user asked. Inbound images are downloaded "
-            "locally and readable with your vision tools. Tool progress is relayed "
-            "through edits to a compact iMessage bubble when enabled."
-        ),
+        platform_hint=LINQ_PLATFORM_HINT,
     )
 
     register_tools(ctx)

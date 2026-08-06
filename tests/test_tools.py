@@ -131,6 +131,44 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
             [{"range": [0, 5], "animation": "jitter"}],
         )
 
+    async def test_capability_inventory_reports_runtime_party_configuration(self):
+        with mock.patch.object(
+            tools,
+            "_configured_app",
+            return_value={
+                "name": "Hermes Arcade",
+                "team_id": "ABCDEFGHIJ",
+                "bundle_id": "com.example.messages",
+            },
+        ), mock.patch.object(
+            tools,
+            "experience_settings",
+            return_value=("ignored.sqlite", "https://calls.example/join"),
+        ):
+            result = json.loads(await tools._handle_list_capabilities({}))
+
+        self.assertTrue(result["success"])
+        self.assertTrue(result["messagesExtension"]["partyCards"])
+        self.assertIn("dungeon", result["hermesParty"]["kinds"])
+        self.assertEqual(
+            result["hermesParty"]["createThenSend"],
+            ["linq_start_experience", "linq_send_experience_card"],
+        )
+        self.assertTrue(result["callHandoff"]["configured"])
+
+    async def test_capability_inventory_rejects_an_invalid_call_handoff(self):
+        with mock.patch.object(
+            tools, "_configured_app", return_value=None
+        ), mock.patch.object(
+            tools,
+            "experience_settings",
+            return_value=("ignored.sqlite", "http://127.0.0.1/private"),
+        ):
+            result = json.loads(await tools._handle_list_capabilities({}))
+
+        self.assertFalse(result["messagesExtension"]["configured"])
+        self.assertFalse(result["callHandoff"]["configured"])
+
     async def test_create_poll_sends_question_then_native_poll(self):
         result = json.loads(
             await tools._handle_create_poll(
@@ -265,6 +303,7 @@ class RegistrationTest(unittest.TestCase):
         tools.register_tools(ctx)
 
         names = {call["name"] for call in calls}
+        self.assertIn("linq_list_capabilities", names)
         self.assertIn("linq_create_poll", names)
         self.assertIn("linq_update_app_card", names)
         self.assertIn("linq_start_tic_tac_toe", names)

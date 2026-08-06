@@ -30,6 +30,7 @@ from .experiences import (
     KINDS,
     experience_secret,
     experience_settings,
+    initial_state,
 )
 
 
@@ -257,6 +258,54 @@ def _layout(args: Dict[str, Any]) -> Dict[str, Any]:
     if (layout.get("image_title") or layout.get("image_subtitle")) and not layout.get("image_url"):
         raise ValueError("image_title and image_subtitle require image_url")
     return layout
+
+
+async def _handle_list_capabilities(args: Dict[str, Any], **_: Any) -> str:
+    """Return a truthful, non-sensitive inventory for the active LINQ turn."""
+    del args
+    _session()
+    app_configured = _configured_app() is not None
+    _, call_url = experience_settings(_extra_config())
+    call_configured = (
+        initial_state("call", call_url=call_url).get("availability") == "ready"
+    )
+    return _json_result(
+        {
+            "success": True,
+            "transport": "linq_imessage",
+            "messageFeatures": {
+                "editableProgress": True,
+                "nativePolls": True,
+                "tapbacksAndUnicodeReactions": True,
+                "screenAndBubbleEffects": True,
+                "animatedAndStyledText": True,
+                "richLinks": True,
+                "voiceMemos": True,
+                "consentedLocation": True,
+            },
+            "messagesExtension": {
+                "configured": app_configured,
+                "ticTacToe": app_configured,
+                "partyCards": app_configured,
+            },
+            "hermesParty": {
+                "stateService": True,
+                "kinds": sorted(KINDS),
+                "createThenSend": [
+                    "linq_start_experience",
+                    "linq_send_experience_card",
+                ],
+            },
+            "callHandoff": {
+                "configured": call_configured,
+                "requiresOneTimeApproval": True,
+            },
+            "unsupportedDirectApiFeatures": [
+                "genmoji_asset_send",
+                "sticker_reaction_send",
+            ],
+        }
+    )
 
 
 async def _handle_rich_message(args: Dict[str, Any], **_: Any) -> str:
@@ -625,6 +674,11 @@ _VOTE_POLL_SCHEMA = {
 
 _NO_ARGS_SCHEMA = {"parameters": {"type": "object", "properties": {}, "additionalProperties": False}}
 
+_LIST_CAPABILITIES_SCHEMA = {
+    **_NO_ARGS_SCHEMA,
+    "description": "Inspect the LINQ/iMessage and Hermes Party capabilities actually configured for this agent. Use before answering what was upgraded, what custom features exist, or whether a Party experience is available; never deny those capabilities from memory alone.",
+}
+
 _VOICE_SCHEMA = {
     "description": "Send a public HTTPS audio file as a native iMessage voice-memo bubble. Local generated speech is delivered automatically through the platform's native voice hook instead.",
     "parameters": {
@@ -704,6 +758,7 @@ _UPDATE_EXPERIENCE_SCHEMA = {"description": "Redraw the experience card that tri
 def register_tools(ctx: Any) -> None:
     """Register LINQ tools with Hermes' global tool registry."""
     tools = (
+        ("linq_list_capabilities", _LIST_CAPABILITIES_SCHEMA, _handle_list_capabilities, _tool_available, "🧭"),
         ("linq_send_rich_message", _RICH_SCHEMA, _handle_rich_message, _tool_available, "✨"),
         ("linq_react", _REACTION_SCHEMA, _handle_reaction, _tool_available, "💬"),
         ("linq_create_poll", _CREATE_POLL_SCHEMA, _handle_create_poll, _tool_available, "🎮"),

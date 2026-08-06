@@ -249,6 +249,7 @@ tool stays hidden without a valid identity; the plugin never fabricates one.
 
 The currently registered model tools are:
 
+- `linq_list_capabilities` for a runtime-truthful inventory before the agent describes or denies installed features
 - `linq_send_rich_message`, `linq_react`, and `linq_send_voice_memo`
 - `linq_create_poll`, `linq_get_poll`, `linq_add_poll_options`, and `linq_vote_poll`
 - `linq_check_imessage`, `linq_request_location`, and `linq_get_location`
@@ -290,6 +291,13 @@ HTTPS URL. Collectible images must be served from the exact trusted Hermes
 Party host, `linq.symbaiex.com`; arbitrary third-party image hosts are rejected.
 Sending experience cards still requires a verified Messages app
 identity, exactly like other interactive cards.
+
+On a dedicated LINQ agent, keep Hermes progressive tool disclosure disabled
+(`tools.tool_search.enabled: off`) so the small LINQ toolset stays directly
+visible on every turn. The platform hint and `linq_list_capabilities` still
+support tool-search deployments, but eager visibility prevents a model from
+answering an upgrade/capability question from stale conversation memory before
+it discovers the installed plugin tools.
 
 Tic-tac-toe uses the public, versioned state URL
 `https://linq.symbaiex.com/linq/apps/tic-tac-toe?v=1&board=---------&turn=x`.
