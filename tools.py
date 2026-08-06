@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+from functools import lru_cache
 from typing import Any, Dict, Optional, Tuple
 
 from . import auth as linq_auth
@@ -140,12 +141,25 @@ def _app_card_available() -> bool:
     return _tool_available() and _configured_app() is not None
 
 
+@lru_cache(maxsize=8)
+def _experience_store_for(path: str, call_url: str) -> ExperienceStore:
+    """Reuse immutable store configuration; each operation still opens its own DB transaction."""
+    return ExperienceStore(path, secret=experience_secret(path), call_url=call_url)
+
+
 def _experience_store() -> ExperienceStore:
-    """Build a restart-stable local store without exposing its ownership key."""
+    """Resolve the restart-stable local store without exposing its ownership key."""
     extra = _extra_config()
     path = str(extra.get("experience_db") or os.getenv("LINQ_EXPERIENCE_DB") or os.path.join(os.path.expanduser("~"), ".hermes", "linq-experiences.sqlite3"))
     call_url = str(extra.get("call_handoff_url") or os.getenv("LINQ_CALL_HANDOFF_URL") or "")
-    return ExperienceStore(path, secret=experience_secret(path), call_url=call_url)
+    return _experience_store_for(path, call_url)
+
+
+def _experience_identifier(args: Dict[str, Any]) -> str:
+    value = args.get("experience_id")
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+        raise ValueError("experience_id must be an opaque identifier")
+    return value
 
 
 def _experience_url(identifier: str, revision: int) -> str:
@@ -477,15 +491,24 @@ async def _handle_start_experience(args: Dict[str, Any], **_: Any) -> str:
 
 async def _handle_read_experience(args: Dict[str, Any], **_: Any) -> str:
     session = _session()
-    card = _experience_store().read(str(args.get("experience_id") or ""), session["chat_id"])
+    card = _experience_store().read(_experience_identifier(args), session["chat_id"])
     return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
 
 
 async def _handle_advance_experience(args: Dict[str, Any], **_: Any) -> str:
     session = _session(require_message=True)
+    identifier = _experience_identifier(args)
+    revision = args.get("revision")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        raise ValueError("revision must be a nonnegative integer")
     action = args.get("action")
     if not isinstance(action, dict): raise ValueError("action must be an object")
-    card = _experience_store().advance(str(args.get("experience_id") or ""), session["chat_id"], action, revision=args.get("revision"), command_id=str(args.get("command_id") or session["message_id"]))
+    command_id = args.get("command_id")
+    if command_id in (None, ""):
+        command_id = session["message_id"]
+    if not isinstance(command_id, str) or len(command_id) > 128:
+        raise ValueError("command_id must be bounded text")
+    card = _experience_store().advance(identifier, session["chat_id"], action, revision=revision, command_id=command_id)
     return _json_result({"success": True, "experience": card, "url": _experience_url(card["id"], card["revision"])})
 
 
@@ -493,7 +516,7 @@ async def _send_experience_card(args: Dict[str, Any], *, update: bool) -> str:
     session = _session(require_message=update)
     app = _configured_app()
     if app is None: raise RuntimeError("No verified Messages extension identity is configured")
-    card = _experience_store().read(str(args.get("experience_id") or ""), session["chat_id"])
+    card = _experience_store().read(_experience_identifier(args), session["chat_id"])
     token, api_base = _client_config()
     card_url = _experience_url(card["id"], card["revision"])
     kwargs = {"layout": _experience_layout(card), "url": card_url, "fallback_text": f"{card['kind'].replace('_', ' ').title()} card", "interactive": True}

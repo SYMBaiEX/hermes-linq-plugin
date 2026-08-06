@@ -219,6 +219,42 @@ class ToolHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_FakeClient.instances[-1].calls[0][0:2], ("update_imessage_app_card", "message-current"))
         self.assertEqual(updated["card"]["message_id"], "game-card-2")
 
+    async def test_experience_advance_rejects_malformed_identifiers_and_revisions(self):
+        valid = {"experience_id": "card_123", "revision": 0, "action": {"type": "care"}}
+        for changes in (
+            {"experience_id": 123},
+            {"experience_id": "../card"},
+            {"revision": None},
+            {"revision": True},
+            {"revision": -1},
+            {"command_id": 123},
+            {"command_id": "x" * 129},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    await tools._handle_advance_experience({**valid, **changes})
+
+    def test_experience_store_configuration_is_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/party.sqlite"
+            sentinel = object()
+            tools._experience_store_for.cache_clear()
+            self.addCleanup(tools._experience_store_for.cache_clear)
+            with mock.patch.dict(
+                tools.os.environ,
+                {"LINQ_EXPERIENCE_DB": path, "LINQ_CALL_HANDOFF_URL": "https://calls.example/join"},
+            ), mock.patch.object(tools, "_extra_config", return_value={}), mock.patch.object(
+                tools, "experience_secret", return_value=b"x" * 32
+            ) as secret, mock.patch.object(
+                tools, "ExperienceStore", return_value=sentinel
+            ) as constructor:
+                self.assertIs(tools._experience_store(), sentinel)
+                self.assertIs(tools._experience_store(), sentinel)
+            secret.assert_called_once_with(path)
+            constructor.assert_called_once_with(
+                path, secret=b"x" * 32, call_url="https://calls.example/join"
+            )
+
 
 class RegistrationTest(unittest.TestCase):
     def test_registers_async_tools_and_gates_app_cards(self):

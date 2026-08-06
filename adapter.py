@@ -57,7 +57,7 @@ from gateway.platforms.base import (
 
 from . import auth as linq_auth
 from .games import GameError, TIC_TAC_TOE_URL, decode_tic_tac_toe_url, render_tic_tac_toe_html
-from .experiences import ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, public_headers, render_html
+from .experiences import MAX_BODY_BYTES, ExperienceError, ExperienceStore, NotFound, RevisionConflict, experience_secret, public_headers, render_html
 from . import signing
 from .linq_api import DEFAULT_API_BASE, LinqApiError, LinqClient, local_media_path
 
@@ -125,11 +125,11 @@ def _experience_routes(store: ExperienceStore):
             return _experience_response(404, {"error": "experience not found"})
 
     async def action(request: "web.Request") -> "web.Response":
-        if request.content_length is not None and request.content_length > 8192:
+        if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
             return _experience_response(413, {"error": "request too large"})
         try:
             raw = await request.read()
-            if len(raw) > 8192:
+            if len(raw) > MAX_BODY_BYTES:
                 return _experience_response(413, {"error": "request too large"})
             payload = json.loads(raw or b"{}")
             if not isinstance(payload, dict): raise ExperienceError("invalid request")
